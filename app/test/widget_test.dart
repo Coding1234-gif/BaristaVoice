@@ -7,6 +7,7 @@ import 'package:flutter_test/flutter_test.dart';
 
 import 'package:barista_voice/core/theme.dart';
 import 'package:barista_voice/features/kiosk/kiosk_screen.dart';
+import 'package:barista_voice/state/cafe_providers.dart';
 
 void main() {
   // Load a deterministic, empty env for this test rather than whatever the
@@ -19,8 +20,13 @@ void main() {
   testWidgets('Kiosk screen shows setup-needed state without a backend',
       (WidgetTester tester) async {
     await tester.pumpWidget(
-      const ProviderScope(
-        child: MaterialApp(home: KioskScreen()),
+      ProviderScope(
+        // main() overrides this once SharedPreferences has loaded (the
+        // provider itself throws until then); no café selected here.
+        overrides: [
+          currentCafeIdProvider.overrideWith((ref) => CurrentCafeController(null)),
+        ],
+        child: const MaterialApp(home: KioskScreen()),
       ),
     );
     await tester.pumpAndSettle();

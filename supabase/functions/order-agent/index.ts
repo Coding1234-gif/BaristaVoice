@@ -117,7 +117,7 @@ interface RequestBody {
 interface LlmToolResult {
   reply: string;
   needsClarification: boolean;
-  order: { items: OrderItemIn[] };
+  order: { items: OrderItemIn[]; removedItemIds?: string[] };
   mentionedItemIds?: string[];
 }
 
@@ -394,7 +394,9 @@ Hard rules — never break these:
 - Never invent or state a price yourself — prices are computed by the app from menu data, not by you.
 - "Another one" / "same again" means add another of the most recently discussed matching item (increase quantity if identical, otherwise add a new line).
 - Pure questions ("what's popular", "what's in that", "how much is my order") must NOT change the order — answer in reply and return the order exactly as it was.
-- Always call ${TOOL_NAME} with the complete current list of items (not a diff) — including ones you didn't just change.
+- Always call ${TOOL_NAME} with the complete current list of items (not a diff) — including ones you didn't just change. Return every CURRENT ORDER line with its \`id\` (changed or not); leave \`id\` out only for brand-new lines.
+- Never drop a CURRENT ORDER line unless the customer asked to remove or replace it. When they do, leave that line out of items AND put its id in order.removedItemIds (otherwise removedItemIds is an empty list). Changing a line (size, milk, quantity, ...) is NOT a removal: return it with the same id.
+- Never say you added, changed or removed something the order doesn't reflect. If you can't do what was asked, say so and leave the order as it was.
 - If the customer adds a special request that isn't one of the menu's structured options (e.g. "extra hot", "light ice", "no whip", "cup with a lid"), capture it verbatim in that item's specialRequest field instead of dropping it or inventing a matching modifier. Don't put anything in specialRequest that's actually one of the menu's real sizes/milk/temperature/modifiers — use the proper field for those.
 
 MENU (json):
@@ -422,6 +424,7 @@ function buildGeminiFunctionDeclaration(itemIds: string[]) {
               items: {
                 type: "OBJECT",
                 properties: {
+                  id: { type: "STRING", nullable: true },
                   menuItemId: { type: "STRING", enum: itemIds },
                   quantity: { type: "INTEGER" },
                   size: { type: "STRING", nullable: true },
@@ -434,8 +437,13 @@ function buildGeminiFunctionDeclaration(itemIds: string[]) {
                 required: ["menuItemId", "quantity"],
               },
             },
+            removedItemIds: {
+              type: "ARRAY",
+              items: { type: "STRING" },
+              description: "ids of CURRENT ORDER lines the customer asked to remove or replace.",
+            },
           },
-          required: ["items"],
+          required: ["items", "removedItemIds"],
         },
         mentionedItemIds: {
           type: "ARRAY",
@@ -468,8 +476,9 @@ export function buildOpenAiTool(itemIds: string[]) {
                 items: {
                   type: "object",
                   properties: {
+                    id: { type: ["string", "null"] },
                     menuItemId: { type: "string", enum: itemIds },
-                    quantity: { type: "integer", minimum: 1 },
+                    quantity: { type: "integer", minimum: 1, maximum: MAX_LINE_QUANTITY },
                     size: { type: ["string", "null"] },
                     milk: { type: ["string", "null"] },
                     temperature: { type: ["string", "null"] },
@@ -484,8 +493,13 @@ export function buildOpenAiTool(itemIds: string[]) {
                   required: ["menuItemId", "quantity"],
                 },
               },
+              removedItemIds: {
+                type: "array",
+                items: { type: "string" },
+                description: "ids of CURRENT ORDER lines the customer asked to remove or replace.",
+              },
             },
-            required: ["items"],
+            required: ["items", "removedItemIds"],
           },
           mentionedItemIds: {
             type: "array",
@@ -743,6 +757,239 @@ export function validateMentionedItemIds(ids: string[] | undefined, menu: Menu):
   return result;
 }
 
+// ---------------------------------------------------------------------------
+// Reconciling the model's proposed order with the real one (H5).
+//
+// The model returns its reply AND a full proposed order in one call, before
+// anything is validated. validateAndEnrich alone used to drop unknown items
+// and strip invalid options silently, so the spoken reply ("added an oat
+// latte") could disagree with the cart (a plain latte, or nothing). Here the
+// validated result is authoritative: nothing is discarded without a record,
+// existing lines survive unless explicitly removed, and whenever the outcome
+// differs from what the model proposed the reply is written from the actual
+// result instead of trusting the model's wording.
+// ---------------------------------------------------------------------------
+
+export interface Rejection {
+  /** add: new line refused. change: edit to an existing line refused (line
+   * left as it was). unavailable: cart line no longer orderable, removed.
+   * restored: the model omitted a line nobody asked to remove, so it stays. */
+  action: "add" | "change" | "unavailable" | "restored";
+  item: string;
+  reasons: string[];
+}
+
+export interface Reconciled {
+  items: OrderItemIn[];
+  added: OrderItemIn[];
+  changed: OrderItemIn[];
+  removed: OrderItemIn[];
+  rejections: Rejection[];
+}
+
+/** Most of one line a single order may hold. A kiosk order is a handful of
+ * drinks; anything above this is far more likely a mis-heard number ("fifty")
+ * than a real order, so it is refused and the customer asked, never clamped. */
+export const MAX_LINE_QUANTITY = 20;
+
+const quantityOf = (l: OrderItemIn) => Number(l.quantity ?? 1);
+
+function lineSignature(l: OrderItemIn): string {
+  return JSON.stringify([
+    l.menuItemId,
+    l.size || null,
+    l.milk || null,
+    l.temperature || null,
+    Boolean(l.decaf),
+    (Array.isArray(l.modifiers) ? [...l.modifiers] : []).sort(),
+    (typeof l.specialRequest === "string" ? l.specialRequest.trim() : "") || null,
+  ]);
+}
+
+const sameLine = (a: OrderItemIn, b: OrderItemIn) =>
+  lineSignature(a) === lineSignature(b) && quantityOf(a) === quantityOf(b);
+
+/** Why [raw] can't be ordered as asked, in customer-facing words. Empty when
+ * it is fine. Strict where validateAndEnrich is lenient: an option the item
+ * doesn't offer is a reason to refuse the line, not to quietly drop the option. */
+export function checkProposedLine(raw: OrderItemIn, item: MenuItem): string[] {
+  const reasons: string[] = [];
+  const names = (opts?: PricedOption[]) => (opts ?? []).map((o) => o.name);
+  // Strict: a missing, fractional, zero, negative, non-finite or huge quantity
+  // is refused — it must never quietly become 1 (or be floored/clamped).
+  const q = raw.quantity;
+  if (typeof q !== "number" || !Number.isInteger(q) || q < 1 || q > MAX_LINE_QUANTITY) {
+    reasons.push(`the quantity has to be a whole number from 1 to ${MAX_LINE_QUANTITY}`);
+  }
+  if (raw.size && !names(item.sizes).includes(raw.size)) {
+    reasons.push(
+      names(item.sizes).length
+        ? `${item.name} comes in ${names(item.sizes).join(", ")}, not ${raw.size}`
+        : `${item.name} doesn't come in different sizes`,
+    );
+  }
+  if (raw.milk && !names(item.milkOptions).includes(raw.milk)) {
+    reasons.push(
+      names(item.milkOptions).length
+        ? `${item.name} can't be made with ${raw.milk} (options: ${names(item.milkOptions).join(", ")})`
+        : `${item.name} doesn't have milk options`,
+    );
+  }
+  if (raw.temperature && !(item.temperatureOptions ?? []).includes(raw.temperature)) {
+    reasons.push(
+      (item.temperatureOptions ?? []).length
+        ? `${item.name} can't be served ${raw.temperature} (options: ${item.temperatureOptions.join(", ")})`
+        : `${item.name} doesn't have a temperature choice`,
+    );
+  }
+  if (raw.decaf === true && !item.decafAvailable) {
+    reasons.push(`${item.name} isn't available decaf`);
+  }
+  for (const m of Array.isArray(raw.modifiers) ? raw.modifiers : []) {
+    if (!names(item.modifiers).includes(m)) {
+      reasons.push(
+        names(item.modifiers).length
+          ? `${item.name} doesn't have "${m}" (options: ${names(item.modifiers).join(", ")})`
+          : `${item.name} doesn't have "${m}"`,
+      );
+    }
+  }
+  return reasons;
+}
+
+export function reconcileOrder(
+  existing: OrderItemIn[] | undefined,
+  proposedRaw: unknown,
+  removedRaw: unknown,
+  menu: Menu,
+): Reconciled {
+  const menuById = new Map(menu.items.map((m) => [m.id, m]));
+  const current = (Array.isArray(existing) ? existing : []).filter((e) => e && typeof e === "object");
+  const out: Reconciled = { items: [], added: [], changed: [], removed: [], rejections: [] };
+  const claimed = new Set<OrderItemIn>();
+  const nameOf = (l: OrderItemIn) => l.name || menuById.get(l.menuItemId)?.name || "that item";
+
+  // A cart line whose product is no longer orderable can't be checked out
+  // (create_canonical_order rejects it), so it leaves the cart — but with a
+  // notice, whatever the model did with it.
+  for (const e of current) {
+    if (!menuById.has(e.menuItemId)) {
+      claimed.add(e);
+      out.rejections.push({ action: "unavailable", item: nameOf(e), reasons: [] });
+    }
+  }
+
+  // No usable proposal: nothing to apply, nothing to lose.
+  if (!Array.isArray(proposedRaw)) {
+    out.items = current.filter((e) => !claimed.has(e));
+    return out;
+  }
+
+  const proposed = proposedRaw.filter((p): p is OrderItemIn => !!p && typeof p === "object");
+  const removedIds = new Set(
+    (Array.isArray(removedRaw) ? removedRaw : []).filter((x): x is string => typeof x === "string"),
+  );
+
+  // Which existing line is the model talking about? By id when it echoed one,
+  // else by identical content (it may return unchanged lines without ids).
+  const findPrior = (raw: OrderItemIn) => {
+    if (typeof raw.id === "string") {
+      const byId = current.find((e) => e.id === raw.id && !claimed.has(e));
+      if (byId) return byId;
+    }
+    const sig = lineSignature(raw);
+    return current.find((e) => !claimed.has(e) && lineSignature(e) === sig);
+  };
+
+  for (const raw of proposed) {
+    const prior = findPrior(raw);
+    if (prior) claimed.add(prior); // claimed at once, so a repeated id becomes a NEW line
+    // The model both returned this line and listed it for removal. We can't
+    // tell which it meant, so the safe reading is "keep" — and say so, since
+    // its reply may well claim the removal.
+    if (prior && typeof prior.id === "string" && removedIds.has(prior.id)) {
+      out.rejections.push({ action: "restored", item: nameOf(prior), reasons: [] });
+    }
+    const menuItem = menuById.get(raw.menuItemId);
+
+    const reasons = !menuItem
+      ? [prior ? "I couldn't match that to our menu" : "it isn't on our menu"]
+      : prior && sameLine(prior, raw)
+      ? []
+      : checkProposedLine(raw, menuItem);
+
+    if (reasons.length) {
+      if (prior) out.items.push(prior); // a refused edit never touches the existing line
+      out.rejections.push({
+        action: prior ? "change" : "add",
+        item: prior
+          ? nameOf(prior)
+          : menuItem?.name ?? (typeof raw.name === "string" && raw.name ? raw.name : "that item"),
+        reasons,
+      });
+      continue;
+    }
+
+    if (prior && sameLine(prior, raw)) {
+      out.items.push(prior);
+      continue;
+    }
+    const clean = validateAndEnrich([raw], menu)[0];
+    if (prior) {
+      clean.id = prior.id;
+      out.changed.push(clean);
+    } else {
+      delete clean.id; // the app mints ids for new lines; never trust the model's
+      out.added.push(clean);
+    }
+    out.items.push(clean);
+  }
+
+  // Lines the model left out: gone only if the customer asked for that.
+  for (const e of current) {
+    if (claimed.has(e)) continue;
+    if (typeof e.id === "string" && removedIds.has(e.id)) {
+      out.removed.push(e);
+      continue;
+    }
+    out.items.push(e);
+    out.rejections.push({ action: "restored", item: nameOf(e), reasons: [] });
+  }
+  return out;
+}
+
+/** Removals the model's reply doesn't acknowledge. A removed line is the one
+ * destructive change, so the customer always hears about it: when the reply
+ * already names the item nothing is added (no repetition); otherwise a short
+ * "Removed X." is appended. Matching is on any significant word of the name. */
+export function unannouncedRemovals(reply: string, removed: OrderItemIn[]): string[] {
+  const text = reply.toLowerCase();
+  return removed
+    .map((l) => l.name ?? "an item")
+    .filter((name) => {
+      const words = name.toLowerCase().split(/\W+/).filter((w) => w.length >= 4);
+      return words.length ? !words.some((w) => text.includes(w)) : !text.includes(name.toLowerCase());
+    });
+}
+
+/** The customer-facing reply for a turn whose outcome differs from what the
+ * model proposed, built only from what actually happened to the cart. */
+export function composeReconciledReply(r: Reconciled): string {
+  const parts: string[] = [];
+  if (r.added.length) parts.push(`Added ${r.added.map((l) => `${l.quantity} ${l.name}`).join(" and ")}.`);
+  if (r.changed.length) parts.push(`Updated ${r.changed.map((l) => l.name).join(" and ")}.`);
+  if (r.removed.length) parts.push(`Removed ${r.removed.map((l) => l.name ?? "an item").join(" and ")}.`);
+  for (const rej of r.rejections) {
+    const why = rej.reasons.join("; ");
+    if (rej.action === "add") parts.push(`I couldn't add ${rej.item}: ${why}.`);
+    else if (rej.action === "change") parts.push(`I couldn't change ${rej.item}: ${why}. It's unchanged.`);
+    else if (rej.action === "unavailable") {
+      parts.push(`${rej.item} is no longer available, so I've taken it off your order.`);
+    } else parts.push(`I've kept ${rej.item} on your order — tell me if you'd like it removed.`);
+  }
+  return parts.join(" ");
+}
+
 /** Fetches ONE café's published, available products straight from the
  * database (anon key, same RLS a customer's own client is bound by) — the
  * only place this function decides what the AI is even allowed to see.
@@ -895,17 +1142,31 @@ export async function handler(req: Request): Promise<Response> {
     }
 
     const result = restoreResultIds(llmResult, bundle.idByShort);
-    const validatedItems = validateAndEnrich(result.order?.items ?? [], menu);
-    const mentionedItemIds = validateMentionedItemIds(result.mentionedItemIds, menu);
+    const reconciled = reconcileOrder(
+      currentOrder?.items,
+      result.order?.items,
+      result.order?.removedItemIds,
+      menu,
+    );
+    // Anything refused, restored or dropped means the model's wording can no
+    // longer be trusted to describe the cart: say what actually happened.
+    const diverged = reconciled.rejections.length > 0;
+    let reply = diverged ? composeReconciledReply(reconciled) : (result.reply ?? FALLBACK_REPLY);
+    if (!diverged) {
+      const silent = unannouncedRemovals(reply, reconciled.removed);
+      if (silent.length) reply = `${reply} Removed ${silent.join(" and ")}.`;
+    }
+    const mentionedItemIds = diverged ? [] : validateMentionedItemIds(result.mentionedItemIds, menu);
     timer.mark("validated");
     timer.log();
 
     return new Response(
       JSON.stringify({
-        reply: result.reply ?? FALLBACK_REPLY,
+        reply,
         needsClarification: Boolean(result.needsClarification),
-        order: { items: validatedItems, status: currentOrder.status ?? "draft" },
+        order: { items: reconciled.items, status: currentOrder.status ?? "draft" },
         mentionedItemIds,
+        ...(diverged ? { rejections: reconciled.rejections } : {}),
         ...(debugTiming ? { _timing: { requestId, ...timer.summary() }, _usage: debugRef.usage } : {}),
       }),
       { headers: { ...corsHeaders, "Content-Type": "application/json" } }

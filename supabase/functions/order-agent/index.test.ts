@@ -646,3 +646,355 @@ Deno.test("handler: token usage is reported in the debug payload on success", as
     net.restore();
   }
 });
+
+// ---------------------------------------------------------------------------
+// H5: the validated cart is authoritative, and the reply must agree with it
+// ---------------------------------------------------------------------------
+
+const { reconcileOrder, composeReconciledReply, checkProposedLine } = mod;
+
+function line(id: string, n: number, extra: Record<string, unknown> = {}) {
+  return { id, menuItemId: uuid(n), name: `Item ${n}`, quantity: 1, size: null, milk: null, temperature: null, decaf: false, modifiers: [], ...extra };
+}
+
+/** Runs one handler turn with the model's tool call stubbed. */
+async function turnWith(model: Record<string, unknown>, currentItems: unknown[]) {
+  const net = withStubbedNetwork(() =>
+    new Response(JSON.stringify({ choices: [{ message: { tool_calls: [{ function: { arguments: JSON.stringify(model) } }] } }] }), { status: 200 })
+  );
+  try {
+    const res = await handler(request({ cafeId: "cafe-1", transcript: "x", currentOrder: { status: "draft", items: currentItems }, history: [] }));
+    return await res.json();
+  } finally {
+    net.restore();
+  }
+}
+
+const names = (json: any) => json.order.items.map((i: any) => i.name);
+
+Deno.test("H5: a valid new item is added, the model's own reply is kept, existing lines are preserved", async () => {
+  const json = await turnWith(
+    { reply: "Got it, one Item 2.", needsClarification: false, order: { items: [{ id: "line-1", menuItemId: "m1", quantity: 1 }, { menuItemId: "m2", quantity: 1 }], removedItemIds: [] } },
+    [line("line-1", 1)],
+  );
+  assertEquals(json.reply, "Got it, one Item 2.");
+  assertEquals(names(json), ["Item 1", "Item 2"]);
+  assertEquals(json.order.items[0].id, "line-1", "existing line keeps its id");
+  assertEquals(json.rejections, undefined);
+});
+
+Deno.test("H5: an unknown item is rejected and explained; the reply never claims it was added", async () => {
+  const json = await turnWith(
+    { reply: "Added a unicorn frappe for you!", needsClarification: false, order: { items: [{ id: "line-1", menuItemId: "m1", quantity: 1 }, { menuItemId: "m99", quantity: 1, name: "Unicorn Frappe" }], removedItemIds: [] } },
+    [line("line-1", 1)],
+  );
+  assertEquals(names(json), ["Item 1"]);
+  assertFalse(json.reply.includes("Added a unicorn"));
+  assert(json.reply.includes("couldn't add Unicorn Frappe"));
+  assert(json.reply.includes("isn't on our menu"));
+  assertEquals(json.rejections[0].action, "add");
+});
+
+Deno.test("H5: a cart line whose product is no longer available is removed WITH an explanation; other lines stay", async () => {
+  const json = await turnWith(
+    { reply: "Anything else?", needsClarification: false, order: { items: [{ id: "line-1", menuItemId: "m1", quantity: 1 }, { id: "line-9", menuItemId: uuid(9), quantity: 1 }], removedItemIds: [] } },
+    [line("line-1", 1), line("line-9", 9)],
+  );
+  assertEquals(names(json), ["Item 1"]);
+  assert(json.reply.includes("Item 9 is no longer available"));
+});
+
+Deno.test("H5: an invalid modifier rejects the new line (not half-added) and lists the real options", async () => {
+  const json = await turnWith(
+    { reply: "One Item 1 with glitter, coming up.", needsClarification: false, order: { items: [{ menuItemId: "m1", quantity: 1, modifiers: ["Glitter"] }], removedItemIds: [] } },
+    [],
+  );
+  assertEquals(json.order.items, []);
+  assert(json.reply.includes('doesn\'t have "Glitter"'));
+  assert(json.reply.includes("Extra shot"));
+  assertFalse(json.reply.includes("coming up"));
+});
+
+Deno.test("H5: invalid milk / size / decaf / temperature are each refused with a reason, never nulled quietly", () => {
+  const menu = makeMenu(3);
+  const item1 = menu.items[0];
+  const item2 = menu.items[1]; // no options at all
+  assert(checkProposedLine({ menuItemId: item1.id, quantity: 1, milk: "Almond" }, item1)[0].includes("can't be made with Almond"));
+  assert(checkProposedLine({ menuItemId: item1.id, quantity: 1, size: "Huge" }, item1)[0].includes("comes in Regular, Large"));
+  assert(checkProposedLine({ menuItemId: item1.id, quantity: 1, temperature: "iced" }, item1)[0].includes("can't be served iced"));
+  assert(checkProposedLine({ menuItemId: item2.id, quantity: 1, decaf: true }, item2)[0].includes("isn't available decaf"));
+  assert(checkProposedLine({ menuItemId: item2.id, quantity: 1, milk: "Oat" }, item2)[0].includes("doesn't have milk options"));
+  assertEquals(checkProposedLine({ menuItemId: item1.id, quantity: 2, milk: "Oat", size: "Large", decaf: true, modifiers: ["Extra shot"] }, item1), []);
+  assertEquals(checkProposedLine({ menuItemId: item1.id, quantity: 0 }, item1).length, 1);
+  assertEquals(checkProposedLine({ menuItemId: item1.id, quantity: NaN }, item1).length, 1);
+});
+
+Deno.test("H5: valid + invalid in one request = partial success, and the reply matches the cart exactly", async () => {
+  const json = await turnWith(
+    { reply: "Added an Item 3 and a unicorn frappe!", needsClarification: false, order: { items: [{ id: "line-1", menuItemId: "m1", quantity: 1 }, { menuItemId: "m3", quantity: 2 }, { menuItemId: "m99", quantity: 1 }], removedItemIds: [] } },
+    [line("line-1", 1)],
+  );
+  assertEquals(names(json), ["Item 1", "Item 3"]);
+  assertEquals(json.order.items[1].quantity, 2);
+  assert(json.reply.startsWith("Added 2 Item 3."));
+  assert(json.reply.includes("couldn't add that item"));
+  assertFalse(json.reply.includes("unicorn"));
+  assertEquals(json.mentionedItemIds, [], "cards belonged to the model's reply, which was replaced");
+});
+
+Deno.test("H5: a line the model silently omitted is restored and the customer is told", async () => {
+  const json = await turnWith(
+    { reply: "Removed it!", needsClarification: false, order: { items: [{ id: "line-2", menuItemId: "m2", quantity: 1 }], removedItemIds: [] } },
+    [line("line-1", 1), line("line-2", 2)],
+  );
+  assertEquals(names(json).sort(), ["Item 1", "Item 2"]);
+  assert(json.reply.includes("kept Item 1"));
+  assertFalse(json.reply.includes("Removed it"));
+});
+
+Deno.test("H5: explicit removal removes only that line and leaves the model's reply alone", async () => {
+  const json = await turnWith(
+    { reply: "Removed Item 1.", needsClarification: false, order: { items: [{ id: "line-2", menuItemId: "m2", quantity: 3 }], removedItemIds: ["line-1"] } },
+    [line("line-1", 1), line("line-2", 2, { quantity: 3 })],
+  );
+  assertEquals(names(json), ["Item 2"]);
+  assertEquals(json.order.items[0].quantity, 3, "unrelated line untouched");
+  assertEquals(json.order.items[0].id, "line-2");
+  assertEquals(json.reply, "Removed Item 1.");
+});
+
+Deno.test("H5: replacing a line = remove the old one, add the new one", async () => {
+  const json = await turnWith(
+    { reply: "Swapped for Item 3.", needsClarification: false, order: { items: [{ menuItemId: "m3", quantity: 1 }], removedItemIds: ["line-1"] } },
+    [line("line-1", 1)],
+  );
+  assertEquals(names(json), ["Item 3"]);
+  assertEquals(json.reply, "Swapped for Item 3.");
+});
+
+Deno.test("H5: quantity update by id changes only that line; a bad quantity leaves the old one", async () => {
+  const ok = await turnWith(
+    { reply: "Two Item 1.", needsClarification: false, order: { items: [{ id: "line-1", menuItemId: "m1", quantity: 2 }, { id: "line-2", menuItemId: "m2", quantity: 1 }], removedItemIds: [] } },
+    [line("line-1", 1), line("line-2", 2)],
+  );
+  assertEquals(ok.order.items.map((i: any) => [i.id, i.quantity]), [["line-1", 2], ["line-2", 1]]);
+  assertEquals(ok.reply, "Two Item 1.");
+
+  const bad = await turnWith(
+    { reply: "Done.", needsClarification: false, order: { items: [{ id: "line-1", menuItemId: "m1", quantity: 0 }], removedItemIds: [] } },
+    [line("line-1", 1, { quantity: 4 })],
+  );
+  assertEquals(bad.order.items[0].quantity, 4);
+  assert(bad.reply.includes("couldn't change Item 1"));
+});
+
+Deno.test("H5: an invalid edit to an existing line leaves that line exactly as it was", async () => {
+  const json = await turnWith(
+    { reply: "Made it huge.", needsClarification: false, order: { items: [{ id: "line-1", menuItemId: "m1", quantity: 1, size: "Huge" }], removedItemIds: [] } },
+    [line("line-1", 1, { size: "Regular" })],
+  );
+  assertEquals(json.order.items[0].size, "Regular");
+  assertFalse(json.reply.includes("huge"));
+  assert(json.reply.includes("It's unchanged"));
+});
+
+Deno.test("H5: an option change by id is applied when valid", async () => {
+  const json = await turnWith(
+    { reply: "Large it is.", needsClarification: false, order: { items: [{ id: "line-1", menuItemId: "m1", quantity: 1, size: "Large", milk: "Oat" }], removedItemIds: [] } },
+    [line("line-1", 1, { size: "Regular" })],
+  );
+  assertEquals([json.order.items[0].id, json.order.items[0].size, json.order.items[0].milk], ["line-1", "Large", "Oat"]);
+  assertEquals(json.reply, "Large it is.");
+});
+
+Deno.test("H5: a response with no items never blanks the cart", async () => {
+  const json = await turnWith({ reply: "Hmm.", needsClarification: true, order: {} }, [line("line-1", 1)]);
+  assertEquals(names(json), ["Item 1"]);
+});
+
+Deno.test("H5: an empty item list with no removals keeps every line (and says so)", async () => {
+  const json = await turnWith({ reply: "Cleared!", needsClarification: false, order: { items: [], removedItemIds: [] } }, [line("line-1", 1)]);
+  assertEquals(names(json), ["Item 1"]);
+  assertFalse(json.reply.includes("Cleared"));
+});
+
+Deno.test("H5: model-supplied ids can't collide: a repeated id becomes a new line, an invented id is dropped", () => {
+  const menu = makeMenu(3);
+  const r = reconcileOrder([line("line-1", 1)] as any, [
+    { id: "line-1", menuItemId: menu.items[0].id, quantity: 1 },
+    { id: "line-1", menuItemId: menu.items[2].id, quantity: 1 },
+    { id: "made-up", menuItemId: menu.items[1].id, quantity: 1 },
+  ], [], menu as any);
+  assertEquals(r.items.length, 3);
+  assertEquals(r.items.map((i: any) => i.id), ["line-1", undefined, undefined]);
+  assertEquals(r.rejections, []);
+});
+
+Deno.test("H5: the composed reply only describes what is really in the result", () => {
+  const menu = makeMenu(3);
+  const r = reconcileOrder([line("line-1", 1)] as any, [
+    { id: "line-1", menuItemId: menu.items[0].id, quantity: 1 },
+    { menuItemId: menu.items[2].id, quantity: 1, milk: "Almond" },
+  ], [], menu as any);
+  const reply = composeReconciledReply(r);
+  assertEquals(r.items.length, 1);
+  assertFalse(reply.startsWith("Added"));
+  assert(reply.includes("couldn't add Item 3"));
+});
+
+Deno.test("H5: the tool schema carries line ids and the explicit removal list", () => {
+  const tool = buildOpenAiTool(["m1"]) as any;
+  const order = tool.function.parameters.properties.order;
+  assertEquals(order.required, ["items", "removedItemIds"]);
+  assert("id" in order.properties.items.items.properties);
+  assert(buildSystemPrompt({ cafeName: "x", items: [] }, { items: [] }).includes("removedItemIds"));
+});
+
+// ---------------------------------------------------------------------------
+// H5 second pass: ids, removal safety, quantities, announcements, cards
+// ---------------------------------------------------------------------------
+
+const { MAX_LINE_QUANTITY, unannouncedRemovals } = mod;
+
+Deno.test("H5b: existing line ids are actually shown to the model and the schema lets it return them", async () => {
+  const net = withStubbedNetwork(() =>
+    new Response(JSON.stringify({ choices: [{ message: { tool_calls: [{ function: { arguments: JSON.stringify({ reply: "ok", needsClarification: false, order: { items: [{ id: "line-1", menuItemId: "m1", quantity: 1 }], removedItemIds: [] } }) } }] } }] }), { status: 200 })
+  );
+  try {
+    await handler(request({ cafeId: "cafe-1", transcript: "x", currentOrder: { status: "draft", items: [line("line-1", 1)] }, history: [] }));
+    const sent = JSON.stringify(net.groqBodies[0]);
+    assert(sent.includes("line-1"), "the CURRENT ORDER json the model sees carries the line id");
+    const props = net.groqBodies[0].tools[0].function.parameters.properties.order.properties;
+    assert("id" in props.items.items.properties);
+    assert("removedItemIds" in props);
+  } finally {
+    net.restore();
+  }
+});
+
+Deno.test("H5b: two lines of the same product with different options are told apart (by id, and by content without ids)", async () => {
+  const cartTwo = [line("a", 1), line("b", 1, { modifiers: ["Extra shot"] })];
+  // By id: edit only the Extra-shot line.
+  const byId = await turnWith(
+    { reply: "Two of those.", needsClarification: false, order: { items: [{ id: "a", menuItemId: "m1", quantity: 1 }, { id: "b", menuItemId: "m1", quantity: 2, modifiers: ["Extra shot"] }], removedItemIds: [] } },
+    cartTwo,
+  );
+  assertEquals(byId.order.items.map((i: any) => [i.id, i.quantity, i.modifiers.length]), [["a", 1, 0], ["b", 2, 1]]);
+
+  // Without ids, even listed in the opposite order: still matched by content.
+  const byContent = await turnWith(
+    { reply: "Two of those.", needsClarification: false, order: { items: [{ menuItemId: "m1", quantity: 2, modifiers: ["Extra shot"] }, { menuItemId: "m1", quantity: 1 }], removedItemIds: [] } },
+    cartTwo,
+  );
+  assertEquals(byContent.order.items.map((i: any) => [i.id, i.quantity]), [["b", 2], ["a", 1]]);
+  assertEquals(byContent.rejections, undefined);
+
+  // Removing one of them removes exactly that one.
+  const removeOne = await turnWith(
+    { reply: "Dropped the extra shot one.", needsClarification: false, order: { items: [{ id: "a", menuItemId: "m1", quantity: 1 }], removedItemIds: ["b"] } },
+    cartTwo,
+  );
+  assertEquals(removeOne.order.items.map((i: any) => i.id), ["a"]);
+});
+
+Deno.test("H5b: a wrong, duplicate or foreign removal id can't remove anything else", async () => {
+  // Typo'd id while the real line is also omitted: the real line stays, customer told.
+  const typo = await turnWith(
+    { reply: "Removed it.", needsClarification: false, order: { items: [{ id: "line-2", menuItemId: "m2", quantity: 1 }], removedItemIds: ["line-11"] } },
+    [line("line-1", 1), line("line-2", 2)],
+  );
+  assertEquals(names(typo).sort(), ["Item 1", "Item 2"]);
+  assert(typo.reply.includes("kept Item 1"));
+
+  // Duplicates and non-strings are harmless and affect only the named line.
+  const dup = await turnWith(
+    { reply: "Removed Item 1.", needsClarification: false, order: { items: [{ id: "line-2", menuItemId: "m2", quantity: 1 }], removedItemIds: ["line-1", "line-1", 7, null] } },
+    [line("line-1", 1), line("line-2", 2)],
+  );
+  assertEquals(names(dup), ["Item 2"]);
+
+  // An id that isn't in the cart (e.g. invented) removes nothing.
+  const foreign = await turnWith(
+    { reply: "Anything else?", needsClarification: false, order: { items: [{ id: "line-1", menuItemId: "m1", quantity: 1 }], removedItemIds: ["not-in-cart"] } },
+    [line("line-1", 1)],
+  );
+  assertEquals(names(foreign), ["Item 1"]);
+  assertEquals(foreign.reply, "Anything else?");
+});
+
+Deno.test("H5b: a line that is both returned AND listed for removal is kept, and the customer is told", async () => {
+  const json = await turnWith(
+    { reply: "Removed Item 1.", needsClarification: false, order: { items: [{ id: "line-1", menuItemId: "m1", quantity: 1 }], removedItemIds: ["line-1"] } },
+    [line("line-1", 1)],
+  );
+  assertEquals(names(json), ["Item 1"]);
+  assertFalse(json.reply.startsWith("Removed"));
+  assert(json.reply.includes("kept Item 1"));
+});
+
+Deno.test("H5b: a real removal the model's reply doesn't mention is announced; one it does mention isn't repeated", async () => {
+  const silent = await turnWith(
+    { reply: "Anything else?", needsClarification: false, order: { items: [{ id: "line-2", menuItemId: "m2", quantity: 1 }], removedItemIds: ["line-1"] } },
+    [line("line-1", 1, { name: "Flat White" }), line("line-2", 2)],
+  );
+  assertEquals(silent.reply, "Anything else? Removed Flat White.");
+
+  const said = await turnWith(
+    { reply: "Okay, no flat white.", needsClarification: false, order: { items: [{ id: "line-2", menuItemId: "m2", quantity: 1 }], removedItemIds: ["line-1"] } },
+    [line("line-1", 1, { name: "Flat White" }), line("line-2", 2)],
+  );
+  assertEquals(said.reply, "Okay, no flat white.");
+  assertEquals(unannouncedRemovals("Dropped the latte.", [{ menuItemId: "x", quantity: 1, name: "Oat Latte" }]), []);
+});
+
+Deno.test("H5b: quantities — NaN, Infinity, zero, negative, fractional, huge, missing and non-numeric are refused, never made 1", () => {
+  const menu = makeMenu(3);
+  const item = menu.items[0];
+  for (const bad of [NaN, Infinity, -Infinity, 0, -2, 1.5, 2.9, MAX_LINE_QUANTITY + 1, 1000, "3", null, undefined]) {
+    assertEquals(
+      checkProposedLine({ menuItemId: item.id, quantity: bad as any }, item).length,
+      1,
+      `quantity ${String(bad)} must be refused`,
+    );
+  }
+  assertEquals(checkProposedLine({ menuItemId: item.id, quantity: 1 }, item), []);
+  assertEquals(checkProposedLine({ menuItemId: item.id, quantity: MAX_LINE_QUANTITY }, item), []);
+});
+
+Deno.test("H5b: an invalid quantity on a new line adds nothing; on an existing line it changes nothing; both are explained", async () => {
+  const fractional = await turnWith(
+    { reply: "Added 2 Item 2.", needsClarification: false, order: { items: [{ id: "line-1", menuItemId: "m1", quantity: 1 }, { menuItemId: "m2", quantity: 2.5 }], removedItemIds: [] } },
+    [line("line-1", 1)],
+  );
+  assertEquals(names(fractional), ["Item 1"]);
+  assert(fractional.reply.includes("whole number from 1 to 20"));
+  assertFalse(fractional.reply.includes("Added 2 Item 2"));
+
+  const huge = await turnWith(
+    { reply: "Fifty!", needsClarification: false, order: { items: [{ id: "line-1", menuItemId: "m1", quantity: 50 }], removedItemIds: [] } },
+    [line("line-1", 1, { quantity: 2 })],
+  );
+  assertEquals(huge.order.items[0].quantity, 2);
+  assert(huge.reply.includes("couldn't change Item 1"));
+});
+
+Deno.test("H5b: the tool schema caps quantity at the same maximum the server enforces", () => {
+  const q = (buildOpenAiTool(["m1"]) as any).function.parameters.properties.order.properties.items.items.properties.quantity;
+  assertEquals([q.minimum, q.maximum], [1, MAX_LINE_QUANTITY]);
+});
+
+Deno.test("H5b: cards — a rejected item gets no card; a normal turn keeps the model's cards; cards never alter the cart", async () => {
+  const rejected = await turnWith(
+    { reply: "Added.", needsClarification: false, order: { items: [{ menuItemId: "m99", quantity: 1 }], removedItemIds: [] }, mentionedItemIds: ["m99", "m3"] },
+    [line("line-1", 1)],
+  );
+  assertEquals(rejected.mentionedItemIds, []);
+  assertEquals(names(rejected), ["Item 1"]);
+
+  const normal = await turnWith(
+    { reply: "Item 3 is lovely.", needsClarification: false, order: { items: [{ id: "line-1", menuItemId: "m1", quantity: 1 }], removedItemIds: [] }, mentionedItemIds: ["m3"] },
+    [line("line-1", 1)],
+  );
+  assertEquals(normal.mentionedItemIds, [uuid(3)]);
+  assertEquals(names(normal), ["Item 1"], "a card for an item not in the cart doesn't add it, and the cart line stays");
+});

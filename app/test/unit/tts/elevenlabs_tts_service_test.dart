@@ -1,4 +1,7 @@
+import 'dart:async';
 import 'dart:typed_data';
+
+import 'package:fake_async/fake_async.dart';
 
 import 'package:flutter_test/flutter_test.dart';
 
@@ -25,6 +28,7 @@ class _FakeTransport implements TtsTransport {
 }
 
 void main() {
+  timeoutTests();
   group('ElevenLabsTtsService.textToSpeech', () {
     test('returns audio bytes on a successful call', () async {
       final audioBytes = Uint8List.fromList([1, 2, 3, 4]);
@@ -165,6 +169,45 @@ void main() {
         throwsA(isA<TtsException>()),
       );
       expect(transport.callCount, 2);
+    });
+  });
+}
+
+class _HangingTransport implements TtsTransport {
+  @override
+  Future<TtsTransportResult> invoke(String text) => Completer<TtsTransportResult>().future;
+}
+
+void timeoutTests() {
+  group('ElevenLabsTtsService timeouts', () {
+    test('a transport that never answers throws a TtsException at the deadline', () {
+      fakeAsync((async) {
+        final service = ElevenLabsTtsService(_HangingTransport(), requestTimeout: const Duration(seconds: 14));
+        Object? error;
+        service.textToSpeech('Hello').catchError((Object e) {
+          error = e;
+          return Uint8List(0);
+        });
+
+        async.elapse(const Duration(seconds: 13));
+        expect(error, isNull);
+        async.elapse(const Duration(seconds: 2));
+
+        expect(error, isA<TtsException>());
+        expect((error as TtsException).message, contains('took too long'));
+      });
+    });
+
+    test('the server\'s structured 504 / the transport\'s 408 read as "took too long", not a generic failure', () async {
+      for (final status in [408, 504]) {
+        final service = ElevenLabsTtsService(
+          _FakeTransport((text) => TtsTransportResult(status: status, data: null)),
+        );
+        await expectLater(
+          service.textToSpeech('Hello'),
+          throwsA(isA<TtsException>().having((e) => e.message, 'message', contains('took too long'))),
+        );
+      }
     });
   });
 }

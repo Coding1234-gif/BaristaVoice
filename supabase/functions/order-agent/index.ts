@@ -117,6 +117,11 @@ interface LlmToolResult {
   mentionedItemIds?: string[];
 }
 
+// The AI provider didn't answer in time. Unlike "didn't catch that", saying
+// the same words again is fine — the problem was on our side, not theirs.
+const TIMEOUT_REPLY =
+  "Sorry, that took too long on my side. Could you try that again?";
+
 const FALLBACK_REPLY =
   "Sorry, I didn't quite catch that. Could you say that again?";
 
@@ -244,10 +249,34 @@ export function retryAfterMs(header: string | null): number | null {
 /** Only a short, provider-suggested wait is worth blocking a customer on. */
 const MAX_RATE_LIMIT_RETRY_WAIT_MS = 2500;
 
+/** Hard ceiling on one whole LLM exchange (every attempt, including the
+ * optional-params retry and a short 429 wait, plus reading the body). A hung
+ * provider must not hold the customer's turn open: the app gives up on this
+ * function at 20s (LlmOrderAgentService.requestTimeout), so this has to be
+ * comfortably below that and still above a normal slow turn (~5-9s). */
+export const LLM_TIMEOUT_MS = 12_000;
+
+/** Why an LLM exchange produced no usable answer. Only ever a coarse label:
+ * nothing from the provider's response (which can echo request details) is
+ * passed on to the client. */
+export type LlmFailure = "timeout" | "rate_limited" | "auth" | "malformed" | "upstream";
+
+export function isTimeoutError(err: unknown): boolean {
+  return err instanceof DOMException && (err.name === "TimeoutError" || err.name === "AbortError");
+}
+
+export function failureFromStatus(status: number): LlmFailure {
+  if (status === 429) return "rate_limited";
+  if (status === 401 || status === 403) return "auth";
+  return "upstream";
+}
+
 interface LlmDebug {
   info?: unknown;
   /** The provider throttled the request (HTTP 429). */
   rateLimited?: boolean;
+  /** Coarse reason the exchange failed; drives the client-facing errorCode. */
+  failure?: LlmFailure;
 }
 
 interface PromptInputs {
@@ -408,10 +437,12 @@ async function callGemini(
   ];
 
   timer.mark("llm_request_start");
+  const signal = AbortSignal.timeout(LLM_TIMEOUT_MS);
   const res = await fetch(
     `https://generativelanguage.googleapis.com/v1beta/models/${LLM_MODEL}:generateContent`,
     {
       method: "POST",
+      signal,
       headers: { "content-type": "application/json", "x-goog-api-key": LLM_API_KEY! },
       body: JSON.stringify({
         system_instruction: { parts: [{ text: buildSystemPrompt(prompt.menu, prompt.order) }] },
@@ -439,6 +470,7 @@ async function callGemini(
     if (debugRef) {
       debugRef.info = { status: res.status, body: text.slice(0, 2000) };
       debugRef.rateLimited = res.status === 429;
+      debugRef.failure = failureFromStatus(res.status);
     }
     return null;
   }
@@ -448,6 +480,7 @@ async function callGemini(
   const parts = data.candidates?.[0]?.content?.parts ?? [];
   const functionCallPart = parts.find((p: { functionCall?: unknown }) => p.functionCall);
   if (!functionCallPart) {
+    if (debugRef) debugRef.failure = "malformed";
     if (debugRef) debugRef.info = { status: res.status, candidates: data.candidates, promptFeedback: data.promptFeedback };
     return null;
   }
@@ -462,7 +495,12 @@ export async function callGroq(
   timer: RequestTimer,
   debugRef?: LlmDebug,
   fetchImpl: typeof fetch = fetch,
+  timeoutMs: number = LLM_TIMEOUT_MS,
 ): Promise<LlmToolResult | null> {
+  // ONE deadline for the whole exchange (all attempts + reading the body):
+  // an aborted fetch rejects with a TimeoutError, which the handler maps to
+  // its own "timeout" failure instead of a generic one.
+  const signal = AbortSignal.timeout(timeoutMs);
   const messages = [
     { role: "system", content: buildSystemPrompt(prompt.menu, prompt.order) },
     ...(history ?? []).map((h) => ({
@@ -490,6 +528,7 @@ export async function callGroq(
   const post = (body: unknown) =>
     fetchImpl("https://api.groq.com/openai/v1/chat/completions", {
       method: "POST",
+      signal,
       headers: {
         "content-type": "application/json",
         authorization: `Bearer ${LLM_API_KEY}`,
@@ -512,6 +551,7 @@ export async function callGroq(
     if (waitMs !== null && waitMs <= MAX_RATE_LIMIT_RETRY_WAIT_MS) {
       await res.text();
       await new Promise((resolve) => setTimeout(resolve, waitMs));
+      signal.throwIfAborted();
       res = await post(body);
     }
   }
@@ -523,6 +563,7 @@ export async function callGroq(
     if (debugRef) {
       debugRef.info = { status: res.status, body: text.slice(0, 2000) };
       debugRef.rateLimited = res.status === 429;
+      debugRef.failure = failureFromStatus(res.status);
     }
     return null;
   }
@@ -530,7 +571,10 @@ export async function callGroq(
   const data = await res.json();
   timer.mark("llm_response_body_parsed");
   const toolCall = data.choices?.[0]?.message?.tool_calls?.[0];
-  if (!toolCall) return null;
+  if (!toolCall) {
+    if (debugRef) debugRef.failure = "malformed";
+    return null;
+  }
 
   return JSON.parse(toolCall.function.arguments) as LlmToolResult;
 }
@@ -710,17 +754,35 @@ export async function handler(req: Request): Promise<Response> {
     };
 
     const debugRef: LlmDebug = {};
-    const llmResult =
-      LLM_PROVIDER === "groq"
-        ? await callGroq(prompt, transcript, history, timer, debugRef)
-        : await callGemini(prompt, transcript, history, timer, debugRef);
+    let llmResult: LlmToolResult | null = null;
+    try {
+      llmResult =
+        LLM_PROVIDER === "groq"
+          ? await callGroq(prompt, transcript, history, timer, debugRef)
+          : await callGemini(prompt, transcript, history, timer, debugRef);
+    } catch (err) {
+      // Classified, never forwarded: the provider's own error text can echo
+      // request details, so the client only gets a coarse errorCode.
+      debugRef.failure = isTimeoutError(err)
+        ? "timeout"
+        : err instanceof SyntaxError
+        ? "malformed"
+        : "upstream";
+      console.error(`order-agent: LLM call failed (${debugRef.failure}):`, err);
+    }
 
     if (!llmResult) {
       timer.log();
-      return failureResponse(
-        debugRef.rateLimited ? RATE_LIMITED_REPLY : FALLBACK_REPLY,
-        debugTiming ? { _timing: { requestId, ...timer.summary() }, _debug: debugRef.info } : {},
-      );
+      const failure = debugRef.failure ?? "upstream";
+      const reply = failure === "timeout"
+        ? TIMEOUT_REPLY
+        : debugRef.rateLimited
+        ? RATE_LIMITED_REPLY
+        : FALLBACK_REPLY;
+      return failureResponse(reply, {
+        errorCode: `llm_${failure}`,
+        ...(debugTiming ? { _timing: { requestId, ...timer.summary() }, _debug: debugRef.info } : {}),
+      });
     }
 
     const result = restoreResultIds(llmResult, bundle.idByShort);

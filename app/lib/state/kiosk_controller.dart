@@ -180,6 +180,16 @@ class KioskController extends StateNotifier<KioskState> {
 
   static const int _maxHistoryTurns = 12;
 
+  /// Backstop around ANY [OrderAgentService]: the real one times out itself
+  /// at 20s (and aborts its request); this only matters if an implementation
+  /// hangs without doing so. Without it a hung turn left the kiosk in
+  /// `thinking`, which disables the mic and typed input.
+  final Duration agentTimeout;
+
+  /// Identifies the turn currently allowed to update the UI. A response (or
+  /// error) from any earlier, abandoned turn finds a newer id and is dropped.
+  int _turnId = 0;
+
   /// ~90s of polling at a 2s interval — long enough for a customer to
   /// tap/insert/approve a card on the Terminal without feeling rushed,
   /// short enough that the kiosk never looks hung if nobody pays.
@@ -195,8 +205,9 @@ class KioskController extends StateNotifier<KioskState> {
     this._orderSubmission,
     this._payment,
     this._menu,
-    this._cafeId,
-  ) : super(const KioskState());
+    this._cafeId, {
+    this.agentTimeout = const Duration(seconds: 22),
+  }) : super(const KioskState());
 
   /// Speaks `text` AND shows it as the "Barista" line in [ConversationPanel]
   /// — unlike an LLM turn (see `_submitTranscript`), every deterministic
@@ -390,6 +401,7 @@ class KioskController extends StateNotifier<KioskState> {
     // in, every retry made the request bigger and showed the AI a run of
     // unanswered, repeated lines.
     final historyBefore = state.history;
+    final turnId = ++_turnId;
     state = state.copyWith(
       listeningStatus: ListeningStatus.thinking,
       history: [...historyBefore, customerTurn],
@@ -409,10 +421,11 @@ class KioskController extends StateNotifier<KioskState> {
         // the server appends it as the final message — sending it in the
         // history too made the model see every utterance twice.
         history: _recentHistory(historyBefore),
-      );
+      ).timeout(agentTimeout, onTimeout: () => throw OrderAgentTimeoutException(agentTimeout));
       // The controller can be rebuilt (café/menu change) while the request
-      // is in flight; the replacement owns the UI now.
-      if (!mounted) return;
+      // is in flight; the replacement owns the UI now. A response for an
+      // older turn (one we already gave up on) must not touch this one.
+      if (!mounted || turnId != _turnId) return;
 
       if (result.retryable) {
         // The server had no real answer (AI provider throttling/failure). Say
@@ -440,12 +453,13 @@ class KioskController extends StateNotifier<KioskState> {
       // reply. Not awaited — speech happens in the background while the
       // rest of the UI (order summary, transcript) is already updated.
       unawaited(_tts.speak(result.reply));
-    } catch (_) {
-      if (!mounted) return;
+    } catch (err) {
+      if (!mounted || turnId != _turnId) return;
       state = state.copyWith(
         listeningStatus: ListeningStatus.idle,
-        errorMessage:
-            "Sorry, something went wrong understanding that. Could you try again?",
+        errorMessage: err is OrderAgentTimeoutException
+            ? "That took too long. Please try again — tap the mic or type."
+            : "Sorry, something went wrong understanding that. Could you try again?",
         history: historyBefore,
         mentionedItemIds: const [],
       );

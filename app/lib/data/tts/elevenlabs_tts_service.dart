@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:typed_data';
 
 import 'tts_service.dart';
@@ -9,9 +10,15 @@ import 'tts_transport.dart';
 /// configured — that's the `ELEVENLABS_VOICE_ID` secret on the server, and
 /// the server never accepts a client-supplied override.
 class ElevenLabsTtsService implements TtsService {
-  final TtsTransport _transport;
+  /// Backstop for one chunk of speech. The transport and the function each
+  /// have their own, shorter deadlines (9s to ElevenLabs, 12s in the app), so
+  /// this only fires if a transport hangs without honouring its own.
+  static const Duration defaultRequestTimeout = Duration(seconds: 14);
 
-  ElevenLabsTtsService(this._transport);
+  final TtsTransport _transport;
+  final Duration requestTimeout;
+
+  ElevenLabsTtsService(this._transport, {this.requestTimeout = defaultRequestTimeout});
 
   @override
   Future<Uint8List> textToSpeech(String text) async {
@@ -20,7 +27,12 @@ class ElevenLabsTtsService implements TtsService {
       throw const TtsException('There is no text to speak.');
     }
 
-    final result = await _transport.invoke(trimmed);
+    final TtsTransportResult result;
+    try {
+      result = await _transport.invoke(trimmed).timeout(requestTimeout);
+    } on TimeoutException {
+      throw const TtsException(_timeoutMessage);
+    }
 
     if (result.status == 200 && result.data is Uint8List) {
       final bytes = result.data as Uint8List;
@@ -33,8 +45,11 @@ class ElevenLabsTtsService implements TtsService {
     throw TtsException(_messageFor(result));
   }
 
+  static const String _timeoutMessage = 'The speech service took too long to respond.';
+
   String _messageFor(TtsTransportResult result) {
     final data = result.data;
+    if (result.status == 408 || result.status == 504) return _timeoutMessage;
     if (data is Map && data['error'] is String) {
       return data['error'] as String;
     }

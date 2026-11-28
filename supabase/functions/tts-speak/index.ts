@@ -48,14 +48,24 @@ interface RequestBody {
   text?: string;
 }
 
-function errorResponse(status: number, message: string): Response {
-  return new Response(JSON.stringify({ error: message }), {
+function errorResponse(status: number, message: string, code?: string): Response {
+  return new Response(JSON.stringify(code ? { error: message, code } : { error: message }), {
     status,
     headers: { ...corsHeaders, "Content-Type": "application/json" },
   });
 }
 
-Deno.serve(async (req) => {
+/** How long ElevenLabs gets to START answering (response headers). Only the
+ * wait for headers is bounded: once audio is streaming, a long clip must not
+ * be cut off mid-playback. The app gives up on this function at 12s
+ * (ElevenLabsTtsService.requestTimeout), so this sits below that. */
+export const ELEVENLABS_HEADERS_TIMEOUT_MS = 9_000;
+
+export async function handler(
+  req: Request,
+  fetchImpl: typeof fetch = fetch,
+  headersTimeoutMs: number = ELEVENLABS_HEADERS_TIMEOUT_MS,
+): Promise<Response> {
   if (req.method === "OPTIONS") {
     return new Response("ok", { headers: corsHeaders });
   }
@@ -100,12 +110,18 @@ Deno.serve(async (req) => {
   timer.mark("body_parsed");
 
   let upstream: Response;
+  const controller = new AbortController();
+  const timeoutId = setTimeout(
+    () => controller.abort(new DOMException("ElevenLabs did not respond in time.", "TimeoutError")),
+    headersTimeoutMs,
+  );
   try {
     timer.mark("elevenlabs_request_start");
-    upstream = await fetch(
+    upstream = await fetchImpl(
       `https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(voiceId)}/stream?output_format=mp3_44100_128`,
       {
         method: "POST",
+        signal: controller.signal,
         headers: {
           "xi-api-key": ELEVENLABS_API_KEY,
           "content-type": "application/json",
@@ -119,9 +135,15 @@ Deno.serve(async (req) => {
     );
     timer.mark("elevenlabs_response_headers_received");
   } catch (err) {
+    if (controller.signal.aborted) {
+      console.error("tts-speak: ElevenLabs timed out waiting for response headers");
+      return errorResponse(504, "The speech provider took too long to respond. Try again shortly.", "tts_timeout");
+    }
     console.error("tts-speak: network error calling ElevenLabs:", err);
     return errorResponse(502, "Could not reach the speech provider. Check your connection and try again.");
   }
+
+  clearTimeout(timeoutId);
 
   if (!upstream.ok || !upstream.body) {
     const detail = await upstream.text().catch(() => "");
@@ -147,4 +169,9 @@ Deno.serve(async (req) => {
       "X-Request-Id": requestId,
     },
   });
-});
+}
+
+// Guarded so tests can import this file without starting a server.
+if (import.meta.main) {
+  Deno.serve((req) => handler(req));
+}

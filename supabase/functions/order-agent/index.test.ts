@@ -277,7 +277,7 @@ Deno.test("callGroq does NOT block a customer on a long 429: flags it and return
 // handler end-to-end, with Supabase + Groq stubbed at the network boundary
 // ---------------------------------------------------------------------------
 
-function withStubbedNetwork(groq: () => Response, menu = makeMenu(3)) {
+function withStubbedNetwork(groq: () => Response | Promise<Response>, menu = makeMenu(3)) {
   const original = globalThis.fetch;
   const groqBodies: Record<string, any>[] = [];
 
@@ -387,5 +387,103 @@ Deno.test("handler: an unparseable model answer no longer blanks the cart", asyn
     assertEquals(json.retryable, true);
   } finally {
     net.restore();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// timeouts (H3): a hung provider must end the turn, classified, not hang it
+// ---------------------------------------------------------------------------
+
+/** A fetch that never answers on its own and only ends when its AbortSignal
+ * fires — what a hung provider looks like to the caller. */
+function hangingFetch(): typeof fetch {
+  return ((_url: string | URL | Request, init?: RequestInit) =>
+    new Promise<Response>((_resolve, reject) => {
+      init!.signal!.addEventListener("abort", () => reject(init!.signal!.reason));
+    })) as typeof fetch;
+}
+
+Deno.test("callGroq: a request that never answers is aborted at the deadline with a TimeoutError", async () => {
+  const started = performance.now();
+  let caught: unknown;
+  try {
+    await callGroq(promptInputs(), "hi", [], new RequestTimer("t"), {}, hangingFetch(), 40);
+  } catch (err) {
+    caught = err;
+  }
+  assert(caught instanceof DOMException && caught.name === "TimeoutError", `got ${caught}`);
+  assert(performance.now() - started < 2000, "must fail at the deadline, not hang");
+});
+
+Deno.test("callGroq: the deadline covers ALL attempts together, not each one", async () => {
+  // First attempt 400s, the retry (without optional params) then hangs.
+  let calls = 0;
+  const fetchImpl = ((_u: string | URL | Request, init?: RequestInit) => {
+    calls++;
+    if (calls === 1) return Promise.resolve(new Response("bad param", { status: 400 }));
+    return new Promise<Response>((_r, reject) => init!.signal!.addEventListener("abort", () => reject(init!.signal!.reason)));
+  }) as typeof fetch;
+  let caught: unknown;
+  try {
+    await callGroq(promptInputs(), "hi", [], new RequestTimer("t"), {}, fetchImpl, 40);
+  } catch (err) {
+    caught = err;
+  }
+  assertEquals(calls, 2);
+  assert(caught instanceof DOMException && caught.name === "TimeoutError");
+});
+
+Deno.test("callGroq: a normal answer is unaffected by the deadline", async () => {
+  const { fetchImpl } = scripted([okResponse()]);
+  const result = await callGroq(promptInputs(), "hi", [], new RequestTimer("t"), {}, fetchImpl, 5000);
+  assertEquals(result?.reply, "Sure.");
+});
+
+Deno.test("handler: a Groq timeout returns a structured, retryable llm_timeout with the cart intact", async () => {
+  const net = withStubbedNetwork(() => Promise.reject(new DOMException("The signal timed out.", "TimeoutError")));
+  try {
+    const res = await handler(request({ cafeId: "cafe-1", transcript: "a latte", currentOrder: cart, history: [] }));
+    const json = await res.json();
+
+    assertEquals(res.status, 200);
+    assertEquals(json.errorCode, "llm_timeout");
+    assertEquals(json.retryable, true);
+    assertEquals(json.order, cart);
+    assertEquals(json.reply, "Sorry, that took too long on my side. Could you try that again?");
+    const text = JSON.stringify(json);
+    assertFalse(text.includes("test-key"), "no secret in the response");
+    assertFalse(text.includes("signal timed out"), "no raw upstream/internal error text in the response");
+  } finally {
+    net.restore();
+  }
+});
+
+Deno.test("handler: timeout, auth, rate-limit and malformed failures are told apart and leak no upstream text", async () => {
+  const cases: { name: string; groq: () => Response | Promise<Response>; code: string }[] = [
+    { name: "timeout", groq: () => Promise.reject(new DOMException("x", "TimeoutError")), code: "llm_timeout" },
+    { name: "auth", groq: () => new Response('{"error":"invalid api key sk-LEAK"}', { status: 401 }), code: "llm_auth" },
+    { name: "rate limit", groq: () => new Response("TPM sk-LEAK", { status: 429, headers: { "retry-after": "38" } }), code: "llm_rate_limited" },
+    { name: "malformed", groq: () => new Response(JSON.stringify({ choices: [{ message: { tool_calls: [{ function: { arguments: "{no" } }] } }] }), { status: 200 }), code: "llm_malformed" },
+    { name: "no tool call", groq: () => new Response(JSON.stringify({ choices: [{ message: {} }] }), { status: 200 }), code: "llm_malformed" },
+    { name: "5xx", groq: () => new Response("boom sk-LEAK", { status: 500 }), code: "llm_upstream" },
+  ];
+  for (const c of cases) {
+    const net = withStubbedNetwork(c.groq);
+    try {
+      // No x-debug-timing header: this is what a real client sees.
+      const res = await handler(new Request("https://stub.supabase.test/functions/v1/order-agent", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ cafeId: "cafe-1", transcript: "a latte", currentOrder: cart, history: [] }),
+      }));
+      const json = await res.json();
+      assertEquals(json.errorCode, c.code, c.name);
+      assertEquals(json.retryable, true, c.name);
+      assertEquals(json.order, cart, c.name);
+      assertFalse(JSON.stringify(json).includes("sk-LEAK"), `${c.name}: upstream text must not reach the client`);
+      assertEquals(json._debug, undefined, c.name);
+    } finally {
+      net.restore();
+    }
   }
 });

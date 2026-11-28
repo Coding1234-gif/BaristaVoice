@@ -32,6 +32,17 @@ class AgentTurnResult {
   });
 }
 
+/// The order-agent request did not answer within the allowed time. Distinct
+/// from other failures so the kiosk can say "that took too long" rather than
+/// "something went wrong understanding that" — the customer's words were fine.
+class OrderAgentTimeoutException implements Exception {
+  final Duration after;
+  const OrderAgentTimeoutException(this.after);
+
+  @override
+  String toString() => 'OrderAgentTimeoutException: no answer after ${after.inSeconds}s';
+}
+
 /// Translates natural language into structured order state. Implementations
 /// must never invent menu items, options or prices that aren't present in
 /// the [CafeMenu] passed in — grounding against the menu is the whole point.

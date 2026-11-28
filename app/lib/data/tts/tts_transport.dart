@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 /// Raw result of calling the `tts-speak` edge function, before
@@ -26,18 +28,25 @@ abstract class TtsTransport {
 class SupabaseTtsTransport implements TtsTransport {
   final SupabaseClient _client;
 
-  SupabaseTtsTransport(this._client);
+  /// Above the function's own 9s wait for ElevenLabs, so its structured 504
+  /// normally arrives first; this aborts the HTTP request if even that doesn't.
+  final Duration requestTimeout;
+
+  SupabaseTtsTransport(this._client, {this.requestTimeout = const Duration(seconds: 12)});
 
   @override
   Future<TtsTransportResult> invoke(String text) async {
+    final abort = Completer<void>();
     try {
-      final response = await _client.functions.invoke(
-        'tts-speak',
-        body: {'text': text},
-      );
+      final response = await _client.functions
+          .invoke('tts-speak', body: {'text': text}, abortSignal: abort.future)
+          .timeout(requestTimeout);
       return TtsTransportResult(status: response.status, data: response.data);
     } on FunctionException catch (e) {
       return TtsTransportResult(status: e.status, data: e.details);
+    } on TimeoutException {
+      if (!abort.isCompleted) abort.complete();
+      return const TtsTransportResult(status: 408, data: null);
     }
   }
 }

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../../models/menu.dart';
@@ -11,9 +13,27 @@ import 'order_agent_service.dart';
 /// (Gemini, Groq, ...) is currently active — that's a manual switch on the
 /// server side via the LLM_PROVIDER/LLM_API_KEY secrets.
 class LlmOrderAgentService implements OrderAgentService {
-  final SupabaseClient _client;
+  /// How long the app waits for one turn. The function's own LLM deadline is
+  /// 12s (`LLM_TIMEOUT_MS`) and a normal turn takes ~2-9s, so 20s only ever
+  /// fires when the function or network is genuinely hung — and it stays
+  /// above the server's deadline so the server's friendlier "took too long"
+  /// reply wins when it can.
+  static const Duration defaultRequestTimeout = Duration(seconds: 20);
 
-  LlmOrderAgentService(this._client);
+  final Future<FunctionResponse> Function(Map<String, dynamic> body, Future<void> abortSignal) _invoke;
+  final Duration requestTimeout;
+
+  LlmOrderAgentService(
+    SupabaseClient client, {
+    this.requestTimeout = defaultRequestTimeout,
+  }) : _invoke = ((body, abortSignal) =>
+            client.functions.invoke('order-agent', body: body, abortSignal: abortSignal));
+
+  /// For tests: swaps the Supabase call for a fake transport.
+  LlmOrderAgentService.withInvoker(
+    this._invoke, {
+    this.requestTimeout = defaultRequestTimeout,
+  });
 
   @override
   Future<AgentTurnResult> interpret({
@@ -26,15 +46,24 @@ class LlmOrderAgentService implements OrderAgentService {
     // No `menu` in the request: the function fetches this café's own
     // published+available products itself and never trusts a client-supplied
     // product list for what the AI can recommend or price.
-    final response = await _client.functions.invoke(
-      'order-agent',
-      body: {
-        'cafeId': cafeId,
-        'transcript': transcript,
-        'currentOrder': currentOrder.toJson(),
-        'history': history.map((h) => h.toJson()).toList(),
-      },
-    );
+    // The abort signal makes a timed-out request actually stop (not just be
+    // ignored), so an abandoned turn can't keep running or answer later.
+    final abort = Completer<void>();
+    final FunctionResponse response;
+    try {
+      response = await _invoke(
+        {
+          'cafeId': cafeId,
+          'transcript': transcript,
+          'currentOrder': currentOrder.toJson(),
+          'history': history.map((h) => h.toJson()).toList(),
+        },
+        abort.future,
+      ).timeout(requestTimeout);
+    } on TimeoutException {
+      if (!abort.isCompleted) abort.complete();
+      throw OrderAgentTimeoutException(requestTimeout);
+    }
 
     final data = response.data as Map<String, dynamic>;
 

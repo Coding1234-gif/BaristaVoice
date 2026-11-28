@@ -454,7 +454,11 @@ class _KioskBody extends ConsumerWidget {
                 else
                   MicButton(
                     phase: phase,
-                    onTap: controller.startListening,
+                    // While listening, a tap cancels (the mic used to ignore
+                    // taps then, leaving no way out of a stuck session).
+                    onTap: phase == KioskPhase.listening
+                        ? controller.stopListening
+                        : controller.startListening,
                   ),
                 if (ttsStatus == TtsPlaybackStatus.blocked) ...[
                   const SizedBox(height: 16),

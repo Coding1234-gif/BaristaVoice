@@ -223,16 +223,47 @@ class KioskController extends StateNotifier<KioskState> {
     state = state.copyWith(audioUnlocked: true);
   }
 
-  Future<void> startListening() async {
-    if (state.listeningStatus != ListeningStatus.idle) return;
+  /// True from the moment a mic tap begins starting recognition until the
+  /// recognizer is actually running (or failed to). Closes the window where
+  /// a second tap during the permission prompt / plugin start-up would run
+  /// two start-ups concurrently — `listeningStatus` is still `idle` then.
+  bool _startingListen = false;
 
+  Future<void> startListening() async {
+    if (state.listeningStatus != ListeningStatus.idle || _startingListen) return;
+    _startingListen = true;
+    try {
+      await _startListening();
+    } catch (e) {
+      debugPrint('[speech] could not start listening: $e');
+      if (mounted) {
+        _recoverToIdle(
+          "Sorry, I couldn't start listening. Tap the mic to try again.",
+        );
+      }
+    } finally {
+      _startingListen = false;
+    }
+  }
+
+  Future<void> _startListening() async {
     // Barge-in: tapping the mic while the AI is speaking (or about to
     // speak) means "stop talking, I have something to say" — interrupt
     // whatever TTS is doing before anything else.
     await _tts.stop();
+    if (!mounted) return;
 
+    // SpeechService routes plugin events to whichever object most recently
+    // called initialize() with itself as `owner` — NOT to the closures the
+    // plugin was first initialised with (it keeps only those, forever). That
+    // is what lets a rebuilt controller (café/menu change) receive events;
+    // see SpeechService's header comment. Every handler below is also
+    // guarded by `mounted`, since a callback can still be in flight when
+    // this controller is disposed.
     final available = await _speech.initialize(
+      owner: this,
       onStatus: (status) {
+        if (!mounted) return;
         debugPrint('[speech] status: $status');
         // The recognizer can end (`notListening`, then `done`) without ever
         // firing `onResult` with isFinal=true — expected, not a bug, on the
@@ -252,29 +283,26 @@ class KioskController extends StateNotifier<KioskState> {
           if (captured.isNotEmpty) {
             _submitTranscript(captured);
           } else {
-            state = state.copyWith(
-              listeningStatus: ListeningStatus.idle,
-              errorMessage: "I didn't catch anything. Tap the mic to try again.",
-            );
+            _recoverToIdle("I didn't catch anything. Tap the mic to try again.");
           }
         }
       },
       onError: (error) {
+        if (!mounted) return;
         debugPrint('[speech] error: $error');
         // Stopping recognition after a final result can itself emit a
         // trailing error event (e.g. "aborted") on some platforms. Once
         // we've moved past the listening phase, a real reply is already in
         // flight or has landed — a stray error here must not clobber it.
         if (state.listeningStatus != ListeningStatus.listening) return;
-        state = state.copyWith(
-          listeningStatus: ListeningStatus.idle,
-          errorMessage: "Sorry, I didn't quite catch that. Could you say that again?",
-        );
+        _recoverToIdle("Sorry, I didn't quite catch that. Could you say that again?");
       },
     );
+    if (!mounted) return;
 
     if (!available) {
       final permanentlyDenied = await _speech.isPermissionPermanentlyDenied;
+      if (!mounted) return;
       state = state.copyWith(
         errorMessage: permanentlyDenied
             ? 'Microphone access is turned off for this app. Enable it in your device Settings to order by voice.'
@@ -290,8 +318,10 @@ class KioskController extends StateNotifier<KioskState> {
       isReviewingOrder: false,
     );
 
-    await _speech.startListening(
+    final started = await _speech.startListening(
+      owner: this,
       onResult: (text, isFinal) {
+        if (!mounted) return;
         debugPrint('[speech] result: "$text" isFinal=$isFinal');
         // The web backend can fire a LATE, synthesized "final" result (see
         // speech_to_text.dart's _onFinalTimeout, ~2s after the recognizer
@@ -303,7 +333,8 @@ class KioskController extends StateNotifier<KioskState> {
         // assistantReply/liveTranscript writes racing to update the UI —
         // exactly the "says two things and interrupts itself" symptom.
         // Once we've moved off `listening` (submitted, errored, or
-        // recovered), no further result event may act.
+        // recovered), no further result event may act. (SpeechService also
+        // drops results from sessions that have ended.)
         if (state.listeningStatus != ListeningStatus.listening) return;
         state = state.copyWith(liveTranscript: text);
         if (isFinal && text.trim().isNotEmpty) {
@@ -311,13 +342,37 @@ class KioskController extends StateNotifier<KioskState> {
         }
       },
     );
+
+    // The service declined (this controller lost ownership, or the plugin
+    // refused) — nothing is listening, so don't sit in `listening` forever.
+    if (mounted && !started && state.listeningStatus == ListeningStatus.listening) {
+      _recoverToIdle("Sorry, I couldn't start listening. Tap the mic to try again.");
+    }
   }
 
+  /// Returns the UI to an interactive state after any speech failure or
+  /// cancellation: mic and typed input both gate on `idle`, so every path
+  /// that ends a listening attempt without a submitted transcript must come
+  /// through here (or [stopListening]).
+  void _recoverToIdle(String? message) {
+    state = state.copyWith(
+      listeningStatus: ListeningStatus.idle,
+      errorMessage: message,
+      clearError: message == null,
+    );
+  }
+
+  /// Cancels an in-progress listening attempt and returns to idle, discarding
+  /// whatever was transcribed so far. Always ends interactive, even if the
+  /// plugin call itself fails or there was nothing to stop.
   Future<void> stopListening() async {
-    await _speech.stop();
+    if (!mounted) return;
+    // Flip the state first: from this point nothing the recognizer emits can
+    // act (handlers require `listening`), and the UI is usable immediately.
     if (state.listeningStatus == ListeningStatus.listening) {
-      state = state.copyWith(listeningStatus: ListeningStatus.idle);
+      state = state.copyWith(listeningStatus: ListeningStatus.idle, liveTranscript: '');
     }
+    await _speech.cancel(this);
   }
 
   Future<void> _submitTranscript(String transcript) async {
@@ -341,7 +396,8 @@ class KioskController extends StateNotifier<KioskState> {
       clearError: true,
     );
 
-    await _speech.stop();
+    await _speech.stop(this);
+    if (!mounted) return;
 
     try {
       final result = await _agent.interpret(
@@ -354,6 +410,9 @@ class KioskController extends StateNotifier<KioskState> {
         // history too made the model see every utterance twice.
         history: _recentHistory(historyBefore),
       );
+      // The controller can be rebuilt (café/menu change) while the request
+      // is in flight; the replacement owns the UI now.
+      if (!mounted) return;
 
       if (result.retryable) {
         // The server had no real answer (AI provider throttling/failure). Say
@@ -382,6 +441,7 @@ class KioskController extends StateNotifier<KioskState> {
       // rest of the UI (order summary, transcript) is already updated.
       unawaited(_tts.speak(result.reply));
     } catch (_) {
+      if (!mounted) return;
       state = state.copyWith(
         listeningStatus: ListeningStatus.idle,
         errorMessage:
@@ -563,6 +623,10 @@ class KioskController extends StateNotifier<KioskState> {
   @override
   void dispose() {
     _paymentPollTimer?.cancel();
+    // Release the shared SpeechService: remove this controller's handlers and
+    // close the mic if it was mid-listen, so no event can reach a disposed
+    // controller and the recognizer isn't left running behind nothing.
+    _speech.detach(this);
     super.dispose();
   }
 }

@@ -34,6 +34,10 @@ export class RequestTimer {
   private readonly t0: number;
   private marks: { label: string; atMs: number }[] = [];
 
+  get requestId(): string {
+    return this.id;
+  }
+
   constructor(id: string) {
     this.id = id;
     this.t0 = performance.now();
@@ -130,6 +134,8 @@ const AUTH_REPLY =
   "I can't take orders right now — something's wrong on our side. Please ask a member of staff for help.";
 const UPSTREAM_REPLY =
   "I'm having trouble reaching my ordering service. Please try again in a moment.";
+const TRUNCATED_REPLY =
+  "That was a lot for me to work out at once. Could you order it in smaller steps?";
 const MALFORMED_REPLY =
   "Sorry, I got my wires crossed on that one. Could you say it again?";
 
@@ -267,10 +273,33 @@ const MAX_RATE_LIMIT_RETRY_WAIT_MS = 2500;
  * comfortably below that and still above a normal slow turn (~5-9s). */
 export const LLM_TIMEOUT_MS = 12_000;
 
+/** Output budget for the first attempt, and the one retry after a
+ * "length" cut-off. Reasoning tokens count against this, so 1024 can be
+ * spent entirely on thinking for a complicated order; the retry roughly
+ * doubles it. Kept modest because completion tokens also count toward the
+ * provider's per-minute token limit. */
+export const TRUNCATION_RETRY_MAX_TOKENS = 2048;
+
+/** Caps on what the CLIENT sends us, applied before it reaches the model
+ * (H4). The app already sends at most 12 prior turns, but each turn's text is
+ * unbounded and every request re-sends all of them — so a long order, or one
+ * pasted blob, silently eats the per-minute token budget. */
+export const MAX_HISTORY_TURNS_TO_LLM = 8;
+export const MAX_HISTORY_TURN_CHARS = 400;
+export const MAX_TRANSCRIPT_CHARS = 600;
+
+export function trimHistory(history: RequestBody["history"] | undefined): RequestBody["history"] {
+  if (!Array.isArray(history)) return [];
+  return history
+    .filter((h) => h && typeof h.text === "string" && (h.role === "customer" || h.role === "assistant"))
+    .slice(-MAX_HISTORY_TURNS_TO_LLM)
+    .map((h) => ({ role: h.role, text: h.text.slice(0, MAX_HISTORY_TURN_CHARS) }));
+}
+
 /** Why an LLM exchange produced no usable answer. Only ever a coarse label:
  * nothing from the provider's response (which can echo request details) is
  * passed on to the client. */
-export type LlmFailure = "timeout" | "rate_limited" | "auth" | "malformed" | "upstream";
+export type LlmFailure = "timeout" | "rate_limited" | "auth" | "malformed" | "truncated" | "upstream";
 
 export function isTimeoutError(err: unknown): boolean {
   return err instanceof DOMException && (err.name === "TimeoutError" || err.name === "AbortError");
@@ -288,6 +317,44 @@ interface LlmDebug {
   rateLimited?: boolean;
   /** Coarse reason the exchange failed; drives the client-facing errorCode. */
   failure?: LlmFailure;
+  /** Token counts the provider reported, summed over every attempt this turn. */
+  usage?: TokenUsage;
+}
+
+export interface TokenUsage {
+  promptTokens: number;
+  completionTokens: number;
+  reasoningTokens: number;
+  totalTokens: number;
+}
+
+/** Token accounting (H4). The provider limit that actually bites is tokens
+ * PER MINUTE (8k on Groq's free tier), so every turn logs what it spent: it
+ * shows how many turns/minute the current menu size really allows and when
+ * reasoning is eating the output budget. Only counts — never any content. */
+export function recordUsage(data: unknown, debugRef: LlmDebug | undefined, timer: RequestTimer) {
+  const u = (data as { usage?: Record<string, any> } | null)?.usage;
+  if (!u) return;
+  const add: TokenUsage = {
+    promptTokens: Number(u.prompt_tokens) || 0,
+    completionTokens: Number(u.completion_tokens) || 0,
+    reasoningTokens: Number(u.completion_tokens_details?.reasoning_tokens) || 0,
+    totalTokens: Number(u.total_tokens) || 0,
+  };
+  if (debugRef) {
+    const prev = debugRef.usage;
+    debugRef.usage = prev
+      ? {
+        promptTokens: prev.promptTokens + add.promptTokens,
+        completionTokens: prev.completionTokens + add.completionTokens,
+        reasoningTokens: prev.reasoningTokens + add.reasoningTokens,
+        totalTokens: prev.totalTokens + add.totalTokens,
+      }
+      : add;
+  }
+  console.log(
+    `[order-agent ${timer.requestId}] tokens prompt=${add.promptTokens} completion=${add.completionTokens} reasoning=${add.reasoningTokens} total=${add.totalTokens}`,
+  );
 }
 
 interface PromptInputs {
@@ -568,19 +635,42 @@ export async function callGroq(
   }
   timer.mark("llm_response_headers_received");
 
-  if (!res.ok) {
-    const text = await res.text();
-    console.error("Groq API error:", res.status, text);
+  // Shared by the first answer and the truncation retry below.
+  const failHttp = async (r: Response): Promise<null> => {
+    const text = await r.text();
+    console.error("Groq API error:", r.status, text);
     if (debugRef) {
-      debugRef.info = { status: res.status, body: text.slice(0, 2000) };
-      debugRef.rateLimited = res.status === 429;
-      debugRef.failure = failureFromStatus(res.status);
+      debugRef.info = { status: r.status, body: text.slice(0, 2000) };
+      debugRef.rateLimited = r.status === 429;
+      debugRef.failure = failureFromStatus(r.status);
     }
+    return null;
+  };
+
+  if (!res.ok) return await failHttp(res);
+
+  let data = await res.json();
+  timer.mark("llm_response_body_parsed");
+  recordUsage(data, debugRef, timer);
+
+  // `finish_reason: "length"` means the model ran out of its output budget
+  // — and on gpt-oss that budget is shared with its hidden reasoning, so a
+  // long reasoning pass can leave NO room for the tool call (or cut the
+  // call's JSON off mid-way). That used to surface as a generic failure.
+  // Retry once with a bigger budget; skip it if the optional cap isn't set
+  // (the provider rejected it earlier), since the budget couldn't be raised.
+  if (data.choices?.[0]?.finish_reason === "length" && body !== baseBody) {
+    console.error("Groq answer hit the output cap; retrying once with a larger budget");
+    res = await post({ ...tunedBody, max_completion_tokens: TRUNCATION_RETRY_MAX_TOKENS });
+    if (!res.ok) return await failHttp(res);
+    data = await res.json();
+    recordUsage(data, debugRef, timer);
+  }
+  if (data.choices?.[0]?.finish_reason === "length") {
+    if (debugRef) debugRef.failure = "truncated";
     return null;
   }
 
-  const data = await res.json();
-  timer.mark("llm_response_body_parsed");
   const toolCall = data.choices?.[0]?.message?.tool_calls?.[0];
   if (!toolCall) {
     if (debugRef) debugRef.failure = "malformed";
@@ -765,12 +855,14 @@ export async function handler(req: Request): Promise<Response> {
     };
 
     const debugRef: LlmDebug = {};
+    const llmHistory = trimHistory(history);
+    const llmTranscript = String(transcript ?? "").slice(0, MAX_TRANSCRIPT_CHARS);
     let llmResult: LlmToolResult | null = null;
     try {
       llmResult =
         LLM_PROVIDER === "groq"
-          ? await callGroq(prompt, transcript, history, timer, debugRef)
-          : await callGemini(prompt, transcript, history, timer, debugRef);
+          ? await callGroq(prompt, llmTranscript, llmHistory, timer, debugRef)
+          : await callGemini(prompt, llmTranscript, llmHistory, timer, debugRef);
     } catch (err) {
       // Classified, never forwarded: the provider's own error text can echo
       // request details, so the client only gets a coarse errorCode.
@@ -793,6 +885,8 @@ export async function handler(req: Request): Promise<Response> {
         ? AUTH_REPLY
         : failure === "malformed"
         ? MALFORMED_REPLY
+        : failure === "truncated"
+        ? TRUNCATED_REPLY
         : UPSTREAM_REPLY;
       return failureResponse(reply, {
         errorCode: `llm_${failure}`,
@@ -812,7 +906,7 @@ export async function handler(req: Request): Promise<Response> {
         needsClarification: Boolean(result.needsClarification),
         order: { items: validatedItems, status: currentOrder.status ?? "draft" },
         mentionedItemIds,
-        ...(debugTiming ? { _timing: { requestId, ...timer.summary() } } : {}),
+        ...(debugTiming ? { _timing: { requestId, ...timer.summary() }, _usage: debugRef.usage } : {}),
       }),
       { headers: { ...corsHeaders, "Content-Type": "application/json" } }
     );

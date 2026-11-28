@@ -28,6 +28,8 @@ const {
   validateAndEnrich,
   validateMentionedItemIds,
   RequestTimer,
+  trimHistory,
+  recordUsage,
 } = mod;
 
 // A menu shaped like the real café's rows: full UUIDs, a long product-photo
@@ -511,4 +513,136 @@ Deno.test("handler: every failure kind gets its OWN customer-facing reply, and n
     }
   }
   assertEquals(new Set(replies.values()).size, cases.length, "each failure has a distinct message");
+});
+
+// ---------------------------------------------------------------------------
+// H4: output-budget truncation, token accounting, input caps
+// ---------------------------------------------------------------------------
+
+const truncatedResponse = (content = "") =>
+  new Response(
+    JSON.stringify({
+      choices: [{ finish_reason: "length", message: { content, tool_calls: undefined } }],
+      usage: { prompt_tokens: 3000, completion_tokens: 1024, total_tokens: 4024, completion_tokens_details: { reasoning_tokens: 1024 } },
+    }),
+    { status: 200 },
+  );
+
+const okWithUsage = () =>
+  new Response(
+    JSON.stringify({
+      choices: [{ finish_reason: "tool_calls", message: { tool_calls: [{ function: { arguments: JSON.stringify(toolArgs) } }] } }],
+      usage: { prompt_tokens: 3000, completion_tokens: 200, total_tokens: 3200, completion_tokens_details: { reasoning_tokens: 90 } },
+    }),
+    { status: 200 },
+  );
+
+Deno.test("callGroq: an answer cut off by the output cap is retried ONCE with a larger budget", async () => {
+  const { bodies, fetchImpl } = scripted([truncatedResponse(), okWithUsage()]);
+  const result = await callGroq(promptInputs(), "hi", [], new RequestTimer("t"), {}, fetchImpl);
+
+  assertEquals(result?.reply, "Sure.");
+  assertEquals(bodies.length, 2);
+  assertEquals(bodies[0].max_completion_tokens, 1024);
+  assertEquals(bodies[1].max_completion_tokens, 2048, "the retry gets more room");
+  assertEquals(bodies[1].reasoning_effort, "low", "…without turning reasoning up");
+});
+
+Deno.test("callGroq: still cut off after the retry -> a 'truncated' failure, and no third attempt", async () => {
+  const { bodies, fetchImpl } = scripted([truncatedResponse(), truncatedResponse()]);
+  const debug: Record<string, unknown> = {};
+  const result = await callGroq(promptInputs(), "hi", [], new RequestTimer("t"), debug, fetchImpl);
+
+  assertEquals(result, null);
+  assertEquals(bodies.length, 2);
+  assertEquals(debug.failure, "truncated");
+});
+
+Deno.test("callGroq: a tool call whose JSON was cut off mid-way is treated as truncation, not a crash", async () => {
+  const cutOff = new Response(
+    JSON.stringify({ choices: [{ finish_reason: "length", message: { tool_calls: [{ function: { arguments: '{"reply":"Sure' } }] } }] }),
+    { status: 200 },
+  );
+  const { fetchImpl } = scripted([cutOff, okWithUsage()]);
+  const result = await callGroq(promptInputs(), "hi", [], new RequestTimer("t"), {}, fetchImpl);
+  assertEquals(result?.reply, "Sure.");
+});
+
+Deno.test("callGroq: no truncation retry when the optional cap was never applied", async () => {
+  // First attempt is rejected (400) so the call falls back to the plain body.
+  const { bodies, fetchImpl } = scripted([new Response("bad param", { status: 400 }), truncatedResponse()]);
+  const debug: Record<string, unknown> = {};
+  const result = await callGroq(promptInputs(), "hi", [], new RequestTimer("t"), debug, fetchImpl);
+
+  assertEquals(result, null);
+  assertEquals(bodies.length, 2, "no pointless third request");
+  assertEquals(debug.failure, "truncated");
+});
+
+Deno.test("recordUsage sums tokens across attempts and reports counts only", () => {
+  const debug: Record<string, any> = {};
+  recordUsage({ usage: { prompt_tokens: 3000, completion_tokens: 1024, total_tokens: 4024, completion_tokens_details: { reasoning_tokens: 1000 } } }, debug, new RequestTimer("t"));
+  recordUsage({ usage: { prompt_tokens: 3000, completion_tokens: 200, total_tokens: 3200 } }, debug, new RequestTimer("t"));
+
+  assertEquals(debug.usage, { promptTokens: 6000, completionTokens: 1224, reasoningTokens: 1000, totalTokens: 7224 });
+  recordUsage({}, debug, new RequestTimer("t")); // no usage field: no change, no throw
+  assertEquals(debug.usage.totalTokens, 7224);
+});
+
+Deno.test("trimHistory keeps the most recent turns, caps each turn's length, and drops malformed entries", () => {
+  const long = "x".repeat(5000);
+  const history = [
+    ...Array.from({ length: 12 }, (_, i) => ({ role: "customer" as const, text: `turn ${i}` })),
+    { role: "assistant" as const, text: long },
+    { role: "robot", text: "bad role" } as never,
+    { role: "customer", text: 42 } as never,
+    null as never,
+  ];
+  const out = trimHistory(history);
+
+  assertEquals(out.length, 8);
+  assertEquals(out.at(-1)!.text.length, 400);
+  assertEquals(out[0].text, "turn 5", "oldest turns are the ones dropped");
+  assertEquals(trimHistory(undefined), []);
+  assertEquals(trimHistory("nope" as never), []);
+});
+
+Deno.test("handler: an oversized transcript and history never reach the model at full size", async () => {
+  const net = withStubbedNetwork(() => okWithUsage());
+  try {
+    const history = Array.from({ length: 12 }, (_, i) => ({ role: "customer", text: "y".repeat(2000) + i }));
+    await handler(request({ cafeId: "cafe-1", transcript: "z".repeat(10_000), currentOrder: cart, history }));
+
+    const msgs = net.groqBodies[0].messages as { role: string; content: string }[];
+    const user = msgs.at(-1)!;
+    assertEquals(user.content.length, 600);
+    // system + <=8 history + current utterance
+    assert(msgs.length <= 10, `sent ${msgs.length} messages`);
+    assert(msgs.slice(1, -1).every((m) => m.content.length <= 400));
+  } finally {
+    net.restore();
+  }
+});
+
+Deno.test("handler: a truncated answer gets its own reply and errorCode, with the cart kept", async () => {
+  const net = withStubbedNetwork(() => truncatedResponse());
+  try {
+    const json = await (await handler(request({ cafeId: "cafe-1", transcript: "a latte", currentOrder: cart, history: [] }))).json();
+    assertEquals(json.errorCode, "llm_truncated");
+    assertEquals(json.retryable, true);
+    assertEquals(json.order, cart);
+    assertFalse(json.reply.includes("didn't quite catch"));
+  } finally {
+    net.restore();
+  }
+});
+
+Deno.test("handler: token usage is reported in the debug payload on success", async () => {
+  const net = withStubbedNetwork(() => okWithUsage());
+  try {
+    const json = await (await handler(request({ cafeId: "cafe-1", transcript: "a latte", currentOrder: cart, history: [] }))).json();
+    assertEquals(json._usage.totalTokens, 3200);
+  } finally {
+    net.restore();
+  }
 });

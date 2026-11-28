@@ -334,3 +334,50 @@ class SpeechService {
     }
   }
 }
+
+
+/// What kind of speech-recognition error the platform reported. Android
+/// reports `error_*` strings, the web (Web Speech API) reports its own
+/// `not-allowed` / `no-speech` / ... codes, and both arrive here as the raw
+/// string. Telling them apart matters because the right thing to say differs:
+/// "say that again" is useless advice when the microphone is blocked.
+enum SpeechFailure { noMatch, aborted, permission, audio, network, busy, language, other }
+
+SpeechFailure classifySpeechError(String error) {
+  final e = error.toLowerCase();
+  if (e.contains('no_match') || e.contains('no-speech') || e.contains('speech_timeout') || e.contains('no_speech')) {
+    return SpeechFailure.noMatch;
+  }
+  if (e.contains('abort')) return SpeechFailure.aborted;
+  if (e.contains('permission') || e.contains('not-allowed') || e.contains('not_allowed') || e.contains('service-not-allowed')) {
+    return SpeechFailure.permission;
+  }
+  if (e.contains('audio')) return SpeechFailure.audio; // error_audio, audio-capture
+  if (e.contains('network')) return SpeechFailure.network;
+  if (e.contains('busy')) return SpeechFailure.busy;
+  if (e.contains('language')) return SpeechFailure.language;
+  return SpeechFailure.other;
+}
+
+/// What to tell the customer for [failure]. `null` means say nothing: the
+/// recognizer was simply interrupted, and the kiosk just returns to idle.
+String? speechFailureMessage(SpeechFailure failure) {
+  switch (failure) {
+    case SpeechFailure.noMatch:
+      return "Sorry, I didn't quite catch that. Could you say that again?";
+    case SpeechFailure.aborted:
+      return null;
+    case SpeechFailure.permission:
+      return 'Microphone access is blocked. Allow the microphone for this app (or site) in your settings, or type your order instead.';
+    case SpeechFailure.audio:
+      return "I can't hear a microphone. Check it's connected and not in use by another app, or type your order instead.";
+    case SpeechFailure.network:
+      return 'Voice ordering needs an internet connection. Check your connection and try again, or type your order.';
+    case SpeechFailure.busy:
+      return 'The microphone is busy. Give it a moment, then tap the mic again.';
+    case SpeechFailure.language:
+      return "Voice recognition isn't available for this device's language. You can type your order instead.";
+    case SpeechFailure.other:
+      return 'Something went wrong with the microphone. Tap the mic to try again, or type your order.';
+  }
+}

@@ -361,13 +361,15 @@ Deno.test("handler: a 429 gives the 'busy' reply, keeps the customer's cart, and
   }
 });
 
-Deno.test("handler: other LLM failures keep the old wording, keep the cart, and are retryable", async () => {
+Deno.test("handler: a provider outage gets its own wording, keeps the cart, and is retryable", async () => {
   const net = withStubbedNetwork(() => new Response("upstream exploded", { status: 500 }));
   try {
     const res = await handler(request({ cafeId: "cafe-1", transcript: "a latte", currentOrder: cart, history: [] }));
     const json = await res.json();
 
-    assertEquals(json.reply, "Sorry, I didn't quite catch that. Could you say that again?");
+    // H2: a provider outage is no longer reported as "didn't catch that".
+    assertEquals(json.reply, "I'm having trouble reaching my ordering service. Please try again in a moment.");
+    assertEquals(json.errorCode, "llm_upstream");
     assertEquals(json.order, cart);
     assertEquals(json.retryable, true);
   } finally {
@@ -486,4 +488,27 @@ Deno.test("handler: timeout, auth, rate-limit and malformed failures are told ap
       net.restore();
     }
   }
+});
+
+Deno.test("handler: every failure kind gets its OWN customer-facing reply, and none is 'didn't catch that'", async () => {
+  const cases: { groq: () => Response | Promise<Response>; code: string }[] = [
+    { groq: () => Promise.reject(new DOMException("x", "TimeoutError")), code: "llm_timeout" },
+    { groq: () => new Response("x", { status: 401 }), code: "llm_auth" },
+    { groq: () => new Response("x", { status: 429, headers: { "retry-after": "38" } }), code: "llm_rate_limited" },
+    { groq: () => new Response(JSON.stringify({ choices: [{ message: {} }] }), { status: 200 }), code: "llm_malformed" },
+    { groq: () => new Response("x", { status: 503 }), code: "llm_upstream" },
+  ];
+  const replies = new Map<string, string>();
+  for (const c of cases) {
+    const net = withStubbedNetwork(c.groq);
+    try {
+      const json = await (await handler(request({ cafeId: "cafe-1", transcript: "a latte", currentOrder: cart, history: [] }))).json();
+      assertEquals(json.errorCode, c.code);
+      assertFalse(json.reply.includes("didn't quite catch"), `${c.code} must not blame the customer's speech`);
+      replies.set(c.code, json.reply);
+    } finally {
+      net.restore();
+    }
+  }
+  assertEquals(new Set(replies.values()).size, cases.length, "each failure has a distinct message");
 });

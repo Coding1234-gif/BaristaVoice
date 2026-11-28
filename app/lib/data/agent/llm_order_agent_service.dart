@@ -73,6 +73,7 @@ class LlmOrderAgentService implements OrderAgentService {
       needsClarification: data['needsClarification'] as bool? ?? false,
       mentionedItemIds: parseMentionedItemIds(data['mentionedItemIds']),
       retryable: data['retryable'] == true,
+      errorCode: data['errorCode'] as String?,
     );
   }
 }

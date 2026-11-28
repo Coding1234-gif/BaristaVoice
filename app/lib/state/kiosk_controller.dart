@@ -306,7 +306,9 @@ class KioskController extends StateNotifier<KioskState> {
         // we've moved past the listening phase, a real reply is already in
         // flight or has landed — a stray error here must not clobber it.
         if (state.listeningStatus != ListeningStatus.listening) return;
-        _recoverToIdle("Sorry, I didn't quite catch that. Could you say that again?");
+        // Say what actually went wrong (blocked mic, no network, ...) rather
+        // than "say that again" for everything — see classifySpeechError.
+        _recoverToIdle(speechFailureMessage(classifySpeechError(error)));
       },
     );
     if (!mounted) return;
@@ -428,6 +430,7 @@ class KioskController extends StateNotifier<KioskState> {
       if (!mounted || turnId != _turnId) return;
 
       if (result.retryable) {
+        debugPrint('[agent] retryable failure: ${result.errorCode ?? "unknown"}');
         // The server had no real answer (AI provider throttling/failure). Say
         // so, but keep the customer's own order and a clean history.
         state = state.copyWith(
@@ -457,9 +460,7 @@ class KioskController extends StateNotifier<KioskState> {
       if (!mounted || turnId != _turnId) return;
       state = state.copyWith(
         listeningStatus: ListeningStatus.idle,
-        errorMessage: err is OrderAgentTimeoutException
-            ? "That took too long. Please try again — tap the mic or type."
-            : "Sorry, something went wrong understanding that. Could you try again?",
+        errorMessage: agentFailureMessage(classifyAgentError(err)),
         history: historyBefore,
         mentionedItemIds: const [],
       );

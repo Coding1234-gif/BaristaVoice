@@ -122,6 +122,17 @@ interface LlmToolResult {
 const TIMEOUT_REPLY =
   "Sorry, that took too long on my side. Could you try that again?";
 
+// Distinct wording per failure (H2): before, auth problems, provider outages
+// and unreadable model answers all told the customer "didn't catch that",
+// which sent them round in circles repeating themselves to no effect.
+// "Didn't catch that" is now only for the catch-all below.
+const AUTH_REPLY =
+  "I can't take orders right now — something's wrong on our side. Please ask a member of staff for help.";
+const UPSTREAM_REPLY =
+  "I'm having trouble reaching my ordering service. Please try again in a moment.";
+const MALFORMED_REPLY =
+  "Sorry, I got my wires crossed on that one. Could you say it again?";
+
 const FALLBACK_REPLY =
   "Sorry, I didn't quite catch that. Could you say that again?";
 
@@ -776,9 +787,13 @@ export async function handler(req: Request): Promise<Response> {
       const failure = debugRef.failure ?? "upstream";
       const reply = failure === "timeout"
         ? TIMEOUT_REPLY
-        : debugRef.rateLimited
+        : failure === "rate_limited" || debugRef.rateLimited
         ? RATE_LIMITED_REPLY
-        : FALLBACK_REPLY;
+        : failure === "auth"
+        ? AUTH_REPLY
+        : failure === "malformed"
+        ? MALFORMED_REPLY
+        : UPSTREAM_REPLY;
       return failureResponse(reply, {
         errorCode: `llm_${failure}`,
         ...(debugTiming ? { _timing: { requestId, ...timer.summary() }, _debug: debugRef.info } : {}),
@@ -804,7 +819,7 @@ export async function handler(req: Request): Promise<Response> {
   } catch (err) {
     console.error("order-agent error:", err);
     timer.log();
-    return failureResponse(FALLBACK_REPLY);
+    return failureResponse(FALLBACK_REPLY, { errorCode: "internal_error" });
   }
 }
 

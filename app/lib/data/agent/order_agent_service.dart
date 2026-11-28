@@ -23,12 +23,18 @@ class AgentTurnResult {
   /// sent with the next request, and [order] must not be adopted.
   final bool retryable;
 
+  /// Server-side failure label for a [retryable] turn (e.g. `llm_timeout`,
+  /// `llm_auth`, `llm_upstream`); null for a normal answer. For logging and
+  /// diagnosis only — [reply] already carries the customer-facing wording.
+  final String? errorCode;
+
   const AgentTurnResult({
     required this.reply,
     required this.order,
     this.needsClarification = false,
     this.mentionedItemIds = const [],
     this.retryable = false,
+    this.errorCode,
   });
 }
 
@@ -41,6 +47,36 @@ class OrderAgentTimeoutException implements Exception {
 
   @override
   String toString() => 'OrderAgentTimeoutException: no answer after ${after.inSeconds}s';
+}
+
+/// Why a request to the order agent threw, as far as the customer needs to
+/// know: "check your connection" and "the service is down" call for
+/// different advice than "something went wrong understanding that".
+enum AgentFailure { timeout, offline, server, other }
+
+AgentFailure classifyAgentError(Object error) {
+  if (error is OrderAgentTimeoutException) return AgentFailure.timeout;
+  // By name, not type: SocketException lives in dart:io (unavailable on the
+  // web build) and the web's failed fetch surfaces as an http ClientException.
+  final type = error.runtimeType.toString();
+  if (type.contains('SocketException') || type.contains('ClientException') || type.contains('Handshake')) {
+    return AgentFailure.offline;
+  }
+  if (type.contains('FunctionException')) return AgentFailure.server;
+  return AgentFailure.other;
+}
+
+String agentFailureMessage(AgentFailure failure) {
+  switch (failure) {
+    case AgentFailure.timeout:
+      return 'That took too long. Please try again — tap the mic or type.';
+    case AgentFailure.offline:
+      return "I can't reach the ordering service. Check your internet connection and try again.";
+    case AgentFailure.server:
+      return "The ordering service is having trouble right now. Please try again in a moment.";
+    case AgentFailure.other:
+      return 'Sorry, something went wrong understanding that. Could you try again?';
+  }
 }
 
 /// Translates natural language into structured order state. Implementations

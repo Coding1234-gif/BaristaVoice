@@ -1,5 +1,5 @@
 // Tests for order-agent. Run with:
-//   deno test --allow-env --node-modules-dir=auto supabase/functions/order-agent/index.test.ts
+//   deno test --allow-env --allow-read --node-modules-dir=auto supabase/functions/order-agent/index.test.ts
 //
 // Covers the compact-prompt/short-id mapping, the Groq call's throttling and
 // optional-parameter handling (with an injected fetch), and the request
@@ -14,6 +14,8 @@ Deno.env.set("LLM_API_KEY", "test-key");
 Deno.env.set("LLM_MODEL", "openai/gpt-oss-120b");
 Deno.env.set("SUPABASE_URL", "https://stub.supabase.test");
 Deno.env.set("SUPABASE_ANON_KEY", "stub-anon");
+// Debug output is operator-only (M4): the helper below authorises itself.
+Deno.env.set("DEBUG_TIMING_TOKEN", "test-debug-token");
 
 const mod = await import("./index.ts");
 const {
@@ -310,7 +312,7 @@ function withStubbedNetwork(groq: () => Response | Promise<Response>, menu = mak
 function request(body: unknown) {
   return new Request("https://stub.supabase.test/functions/v1/order-agent", {
     method: "POST",
-    headers: { "content-type": "application/json", "x-debug-timing": "1" },
+    headers: { "content-type": "application/json", "x-debug-timing": "1", "x-debug-token": "test-debug-token" },
     body: JSON.stringify(body),
   });
 }
@@ -997,4 +999,289 @@ Deno.test("H5b: cards — a rejected item gets no card; a normal turn keeps the 
   );
   assertEquals(normal.mentionedItemIds, [uuid(3)]);
   assertEquals(names(normal), ["Item 1"], "a card for an item not in the cart doesn't add it, and the cart line stays");
+});
+
+// ---------------------------------------------------------------------------
+// M4: public-endpoint protection — size caps, rate limits, operator-only debug
+// ---------------------------------------------------------------------------
+
+const { MAX_BODY_CHARS, MAX_ORDER_LINES, clientIp, checkRateLimits, debugAllowed } = mod;
+
+function rawRequest(body: string, headers: Record<string, string> = {}, method = "POST") {
+  return new Request("https://stub.supabase.test/functions/v1/order-agent", {
+    method,
+    headers: { "content-type": "application/json", ...headers },
+    body: method === "GET" ? undefined : body,
+  });
+}
+
+const okModel = { reply: "ok", needsClarification: false, order: { items: [], removedItemIds: [] } };
+const groqOk = () =>
+  new Response(JSON.stringify({ choices: [{ message: { tool_calls: [{ function: { arguments: JSON.stringify(okModel) } }] } }] }), { status: 200 });
+
+/** Network stub that also answers the rate-limit RPC. */
+function withLimiter(verdict: () => Response | Promise<Response>) {
+  const calls: Record<string, any>[] = [];
+  const original = globalThis.fetch;
+  const inner = withStubbedNetwork(groqOk);
+  const stubbed = globalThis.fetch;
+  globalThis.fetch = ((input: string | URL | Request, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    if (url.includes("/rest/v1/rpc/check_rate_limits")) {
+      calls.push({ headers: init!.headers, body: JSON.parse(init!.body as string) });
+      return Promise.resolve(verdict());
+    }
+    return stubbed(input as any, init);
+  }) as typeof fetch;
+  Deno.env.set("SUPABASE_SERVICE_ROLE_KEY", "service-key");
+  return {
+    calls,
+    groqBodies: inner.groqBodies,
+    restore: () => {
+      Deno.env.delete("SUPABASE_SERVICE_ROLE_KEY");
+      inner.restore();
+      globalThis.fetch = original;
+    },
+  };
+}
+
+const allowRow = () => new Response(JSON.stringify([{ allowed: true, blocked_bucket: null, retry_after_seconds: 0 }]), { status: 200 });
+const blockRow = () => new Response(JSON.stringify([{ allowed: false, blocked_bucket: "order-agent:ip:1.2.3.4", retry_after_seconds: 17 }]), { status: 200 });
+const validBody = () => JSON.stringify({ cafeId: "cafe-1", transcript: "a latte", currentOrder: { status: "draft", items: [] }, history: [] });
+
+Deno.test("M4: an over-limit caller is refused BEFORE the model is called, keeps their cart, and is told to wait", async () => {
+  const net = withLimiter(blockRow);
+  try {
+    const cartBody = JSON.stringify({ cafeId: "cafe-1", transcript: "x", currentOrder: { status: "draft", items: [line("line-1", 1)] }, history: [] });
+    const res = await handler(rawRequest(cartBody, { "cf-connecting-ip": "1.2.3.4" }));
+    const json = await res.json();
+    assertEquals(net.groqBodies.length, 0, "no Groq call for a rate-limited request");
+    assertEquals(json.errorCode, "rate_limited");
+    assertEquals(json.retryable, true);
+    assertEquals(json.retryAfterSeconds, 17);
+    assertEquals(json.order.items.length, 1, "the customer's cart is handed back untouched");
+    assertFalse(json.reply.toLowerCase().includes("didn't quite catch"));
+  } finally {
+    net.restore();
+  }
+});
+
+Deno.test("M4: an allowed request charges the caller's IP first, then the café, in one limiter call, with the service key", async () => {
+  const net = withLimiter(allowRow);
+  try {
+    const res = await handler(rawRequest(validBody(), { "cf-connecting-ip": "9.9.9.9" }));
+    assertEquals((await res.json()).errorCode, undefined);
+    assertEquals(net.calls.length, 1);
+    assertEquals(net.calls[0].body.p_buckets, ["order-agent:ip:9.9.9.9", "order-agent:cafe:cafe-1"]);
+    assertEquals(net.calls[0].body.p_window_seconds, 60);
+    assertEquals((net.calls[0].headers as any).authorization, "Bearer service-key");
+    assertEquals(net.groqBodies.length, 1);
+  } finally {
+    net.restore();
+  }
+});
+
+Deno.test("M4: the limiter fails OPEN — an error, a missing function or a timeout never stops ordering", async () => {
+  for (const verdict of [
+    () => new Response(JSON.stringify({ message: "function check_rate_limits not found" }), { status: 404 }),
+    () => new Response("boom", { status: 500 }),
+    () => { throw new Error("network down"); },
+  ]) {
+    const net = withLimiter(verdict as any);
+    try {
+      const res = await handler(rawRequest(validBody()));
+      const json = await res.json();
+      assertEquals(json.errorCode, undefined);
+      assertEquals(net.groqBodies.length, 1, "the order still reached the model");
+    } finally {
+      net.restore();
+    }
+  }
+});
+
+Deno.test("M4: without a service key (e.g. limiter not set up yet) requests are simply allowed and no RPC is attempted", async () => {
+  const net = withStubbedNetwork(groqOk);
+  try {
+    const res = await handler(rawRequest(validBody()));
+    assertEquals((await res.json()).errorCode, undefined);
+  } finally {
+    net.restore();
+  }
+});
+
+Deno.test("M4: checkRateLimits reports the retry delay and never throws", async () => {
+  Deno.env.set("SUPABASE_SERVICE_ROLE_KEY", "k");
+  try {
+    assertEquals(await checkRateLimits([{ key: "a", limit: 1 }], 60, (() => Promise.resolve(blockRow())) as any), { allowed: false, retryAfter: 17 });
+    assertEquals(await checkRateLimits([{ key: "a", limit: 1 }], 60, (() => Promise.reject(new Error("x"))) as any), { allowed: true });
+  } finally {
+    Deno.env.delete("SUPABASE_SERVICE_ROLE_KEY");
+  }
+});
+
+Deno.test("M4: oversized or malformed requests are refused cheaply, before any menu lookup or model call", async () => {
+  const net = withStubbedNetwork(groqOk);
+  try {
+    const big = JSON.stringify({ cafeId: "cafe-1", transcript: "x".repeat(MAX_BODY_CHARS), currentOrder: { items: [] }, history: [] });
+    assertEquals((await handler(rawRequest(big))).status, 413);
+    assertEquals((await handler(rawRequest("{not json"))).status, 400);
+    assertEquals((await handler(rawRequest("null"))).status, 400);
+    assertEquals((await handler(rawRequest(JSON.stringify({ cafeId: "c".repeat(200), currentOrder: { items: [] } })))).status, 400);
+    assertEquals((await handler(rawRequest(JSON.stringify({ cafeId: 5, currentOrder: { items: [] } })))).status, 400);
+    assertEquals((await handler(rawRequest(JSON.stringify({ cafeId: "cafe-1" })))).status, 400);
+    const tooMany = JSON.stringify({ cafeId: "cafe-1", transcript: "x", currentOrder: { items: Array.from({ length: MAX_ORDER_LINES + 1 }, (_, i) => line(`l${i}`, 1)) }, history: [] });
+    assertEquals((await handler(rawRequest(tooMany))).status, 400);
+    assertEquals((await handler(rawRequest("", {}, "GET"))).status, 405);
+    assertEquals(net.groqBodies.length, 0);
+  } finally {
+    net.restore();
+  }
+});
+
+Deno.test("M4: a normal-sized order at the line cap is still accepted", async () => {
+  const net = withStubbedNetwork(groqOk);
+  try {
+    const items = Array.from({ length: MAX_ORDER_LINES }, (_, i) => line(`l${i}`, 1, { modifiers: [`m${i}`] }));
+    const res = await handler(rawRequest(JSON.stringify({ cafeId: "cafe-1", transcript: "x", currentOrder: { status: "draft", items }, history: [] })));
+    assertEquals(res.status, 200);
+  } finally {
+    net.restore();
+  }
+});
+
+Deno.test("M4: debug output (_timing/_usage/_debug) needs the operator token; the public header alone gets nothing", async () => {
+  const net = withStubbedNetwork(groqOk);
+  try {
+    const call = async (headers: Record<string, string>) => await (await handler(rawRequest(validBody(), headers))).json();
+
+    const publicCaller = await call({ "x-debug-timing": "1" });
+    const wrongToken = await call({ "x-debug-timing": "1", "x-debug-token": "guess" });
+    const operator = await call({ "x-debug-timing": "1", "x-debug-token": "test-debug-token" });
+    const tokenOnly = await call({ "x-debug-token": "test-debug-token" });
+    for (const j of [publicCaller, wrongToken, tokenOnly]) {
+      assertEquals(j._timing, undefined);
+      assertEquals(j._usage, undefined);
+      assertEquals(j._debug, undefined);
+    }
+    assert(operator._timing !== undefined);
+
+    // With no secret configured on the server, debug is off for everyone.
+    Deno.env.delete("DEBUG_TIMING_TOKEN");
+    try {
+      const noSecret = await call({ "x-debug-timing": "1", "x-debug-token": "" });
+      assertEquals(noSecret._timing, undefined);
+      assertFalse(debugAllowed(rawRequest("{}", { "x-debug-timing": "1", "x-debug-token": "" })));
+    } finally {
+      Deno.env.set("DEBUG_TIMING_TOKEN", "test-debug-token");
+    }
+  } finally {
+    net.restore();
+  }
+});
+
+// ---- M4 security review fixes -------------------------------------------
+
+const { normaliseIp, resetLocalRateLimits } = mod;
+
+Deno.test("M4 review: only Cloudflare's header is trusted; client-settable headers can't pick a bucket", () => {
+  assertEquals(clientIp(rawRequest("", { "cf-connecting-ip": "1.1.1.1", "x-forwarded-for": "2.2.2.2" })), "1.1.1.1");
+  // Spoofable headers are IGNORED, so a caller can't evade their own bucket or name a victim's.
+  assertEquals(clientIp(rawRequest("", { "x-forwarded-for": "3.3.3.3, 4.4.4.4" })), "unknown");
+  assertEquals(clientIp(rawRequest("", { "x-forwarded-for": "3.3.3.3" })), "unknown", "a well-formed spoofed XFF must not be believed");
+  assertEquals(clientIp(rawRequest("", { "x-real-ip": "5.5.5.5" })), "unknown");
+  assertEquals(clientIp(rawRequest("", {})), "unknown");
+  // Garbage in the trusted header can't put arbitrary text in a bucket key.
+  assertEquals(clientIp(rawRequest("", { "cf-connecting-ip": "evil'; drop table x;--" })), "unknown");
+  assertEquals(clientIp(rawRequest("", { "cf-connecting-ip": "z".repeat(500) })), "unknown");
+  assertEquals(clientIp(rawRequest("", { "cf-connecting-ip": "999.1.1.1" })), "unknown");
+});
+
+Deno.test("M4 review: IP normalisation — IPv4 canonical, IPv6 collapsed to its /64, mapped IPv4 unwrapped", () => {
+  assertEquals(normaliseIp(" 8.8.8.8 "), "8.8.8.8");
+  assertEquals(normaliseIp("2001:db8:1:2:aaaa:bbbb:cccc:dddd"), "2001:0db8:0001:0002/64");
+  assertEquals(normaliseIp("2001:DB8:1:2::1"), "2001:0db8:0001:0002/64");
+  assertEquals(normaliseIp("2001:db8:1:2:ffff::9"), "2001:0db8:0001:0002/64", "same /64, different host bits = same bucket");
+  assertEquals(normaliseIp("::ffff:1.2.3.4"), "1.2.3.4");
+  assertEquals(normaliseIp("::1"), "0000:0000:0000:0000/64");
+  for (const bad of ["", null, undefined, "1.2.3", "1.2.3.4.5", ":::", "1::2::3", "gggg::1", "1:2:3:4:5:6:7:8:9", "12345::1"]) {
+    assertEquals(normaliseIp(bad as any), null, `${String(bad)} must be rejected`);
+  }
+});
+
+Deno.test("M4 review: a caller with no trusted IP shares one 'unknown' bucket with its own larger limit", async () => {
+  const net = withLimiter(allowRow);
+  try {
+    await handler(rawRequest(validBody()));
+    assertEquals(net.calls[0].body.p_buckets[0], "order-agent:ip:unknown");
+    assertEquals(net.calls[0].body.p_limits[0], 300);
+    await handler(rawRequest(validBody(), { "cf-connecting-ip": "7.7.7.7" }));
+    assertEquals(net.calls[1].body.p_limits[0], 30);
+  } finally {
+    net.restore();
+  }
+});
+
+Deno.test("M4 review: the café bucket uses the database's canonical id, so alternative UUID spellings share ONE bucket", async () => {
+  const canonical = "2e93cdf0-cdfb-4e16-8fe2-f01ff9877605";
+  const net = withLimiter(allowRow);
+  const underlying = globalThis.fetch;
+  globalThis.fetch = ((input: string | URL | Request, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    if (url.includes("/rest/v1/cafes")) {
+      return Promise.resolve(new Response(JSON.stringify({ id: canonical, name: "Bean & Bloom Café" }), { status: 200, headers: { "content-type": "application/json" } }));
+    }
+    return underlying(input as any, init);
+  }) as typeof fetch;
+  try {
+    for (const spelling of [canonical.toUpperCase(), canonical.replaceAll("-", ""), `{${canonical}}`]) {
+      const body = JSON.stringify({ cafeId: spelling, transcript: "x", currentOrder: { items: [] }, history: [] });
+      await handler(rawRequest(body, { "cf-connecting-ip": "6.6.6.6" }));
+    }
+    const cafeKeys = new Set(net.calls.map((c) => c.body.p_buckets[1]));
+    assertEquals([...cafeKeys], [`order-agent:cafe:${canonical}`]);
+  } finally {
+    globalThis.fetch = underlying;
+    net.restore();
+  }
+});
+
+Deno.test("M4 review: if the shared limiter is unavailable, per-instance counters still cap a flood — and normal use is unaffected", async () => {
+  resetLocalRateLimits();
+  const outages: (() => Response)[] = [
+    () => new Response(JSON.stringify({ message: "function not found" }), { status: 404 }), // SQL not run yet
+    () => new Response("[]", { status: 200 }), // malformed answer
+  ];
+  for (const outage of outages) {
+    resetLocalRateLimits();
+    Deno.env.set("ORDER_AGENT_IP_PER_MIN", "3");
+    const net = withLimiter(outage);
+    try {
+      const statuses: (string | undefined)[] = [];
+      for (let i = 0; i < 5; i++) {
+        const j = await (await handler(rawRequest(validBody(), { "cf-connecting-ip": "4.4.4.4" }))).json();
+        statuses.push(j.errorCode);
+      }
+      assertEquals(statuses, [undefined, undefined, undefined, "rate_limited", "rate_limited"]);
+      assertEquals(net.groqBodies.length, 3, "the flood never reached the model beyond the cap");
+      // A different caller is unaffected by that caller's flood.
+      const other = await (await handler(rawRequest(validBody(), { "cf-connecting-ip": "4.4.4.9" }))).json();
+      assertEquals(other.errorCode, undefined);
+    } finally {
+      Deno.env.delete("ORDER_AGENT_IP_PER_MIN");
+      net.restore();
+      resetLocalRateLimits();
+    }
+  }
+});
+
+Deno.test("M4 review: the SQL cleanup is bounded, can't touch a live window, and keeps the function service-role only", async () => {
+  for (const file of ["../../endpoint_rate_limits.sql", "../../schema.sql"]) {
+    const sql = await Deno.readTextFile(new URL(file, import.meta.url));
+    assert(sql.includes("limit 500"), `${file}: cleanup must be batch-limited`);
+    assert(sql.includes("window_start < now() - interval '1 hour'"), `${file}: cleanup only removes finished windows`);
+    assertFalse(sql.includes("interval '1 day'"));
+    assert(sql.includes("revoke all on function public.check_rate_limits(text[], integer[], integer) from public, anon, authenticated;"));
+    assert(sql.includes("grant execute on function public.check_rate_limits(text[], integer[], integer) to service_role;"));
+    assert(sql.includes("alter table public.rate_limit_hits enable row level security;"));
+  }
 });

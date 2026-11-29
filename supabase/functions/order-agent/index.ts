@@ -92,6 +92,9 @@ interface MenuItem {
 interface Menu {
   cafeName: string;
   items: MenuItem[];
+  /** The café's id exactly as the database stores it. Rate-limit keys use
+   * this, never the caller's spelling (Postgres accepts one UUID in many). */
+  canonicalId?: string;
 }
 
 interface OrderItemIn {
@@ -1002,7 +1005,7 @@ async function fetchCafeMenu(cafeId: string, timer: RequestTimer): Promise<Menu 
   // serially so this stage costs one round trip instead of two.
   timer.mark("db_fetch_start");
   const [{ data: cafe }, { data: rows, error }] = await Promise.all([
-    supabase.from("cafes").select("name").eq("id", cafeId).maybeSingle(),
+    supabase.from("cafes").select("id, name").eq("id", cafeId).maybeSingle(),
     supabase.from("menu_items").select("data").eq("cafe_id", cafeId).eq("status", "published"),
   ]);
   timer.mark("db_fetch_end");
@@ -1014,13 +1017,176 @@ async function fetchCafeMenu(cafeId: string, timer: RequestTimer): Promise<Menu 
     .map((row) => row.data)
     .filter((item) => item.available !== false);
 
-  return { cafeName: cafe.name as string, items };
+  return { cafeName: cafe.name as string, items, canonicalId: String(cafe.id ?? cafeId).toLowerCase() };
+}
+
+// ---------------------------------------------------------------------------
+// Abuse protection (M4). This function is public (verify_jwt = false: the
+// kiosk has no user login, only the anon key, which ships in the app), so
+// without limits anyone could spend the Groq quota. Three layers: bounded
+// request size, per-IP + per-café rate limits (Postgres-backed, see
+// supabase/endpoint_rate_limits.sql), and debug output only for the operator.
+// ---------------------------------------------------------------------------
+
+/** A real request is ~2-6 KB; this is generous headroom, not a tight fit. */
+export const MAX_BODY_CHARS = 64_000;
+/** A kiosk order is a handful of lines. Refused, never truncated: silently
+ * cutting the cart would corrupt the customer's order. */
+export const MAX_ORDER_LINES = 50;
+const MAX_CAFE_ID_CHARS = 64;
+
+const RATE_LIMITED_ABUSE_REPLY =
+  "You're sending requests a little fast — please wait a few seconds and try again.";
+
+function intEnv(name: string, fallback: number): number {
+  const n = Number(Deno.env.get(name));
+  return Number.isFinite(n) && n >= 1 ? Math.floor(n) : fallback;
+}
+
+/** IPv4 as-is; IPv6 reduced to its /64 (one subscriber), so cycling through
+ * addresses in a prefix can't mint fresh buckets. Anything else is rejected,
+ * which also keeps arbitrary header text out of bucket keys. */
+export function normaliseIp(raw: string | null | undefined): string | null {
+  const s = (raw ?? "").trim().toLowerCase();
+  if (!s || s.length > 45) return null;
+  const v4 = (x: string) => {
+    const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(x);
+    if (!m) return null;
+    const o = m.slice(1).map(Number);
+    return o.every((n) => n <= 255) ? o.join(".") : null;
+  };
+  const plain = v4(s);
+  if (plain) return plain;
+  const mapped = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/.exec(s);
+  if (mapped) return v4(mapped[1]);
+  if (!s.includes(":") || !/^[0-9a-f:]+$/.test(s)) return null;
+  const halves = s.split("::");
+  if (halves.length > 2) return null;
+  const toGroups = (h: string) => (h === "" ? [] : h.split(":"));
+  const head = toGroups(halves[0]);
+  const tail = halves.length === 2 ? toGroups(halves[1]) : [];
+  if (halves.length === 1 && head.length !== 8) return null;
+  if (halves.length === 2 && head.length + tail.length > 7) return null;
+  const groups = halves.length === 2
+    ? [...head, ...Array(8 - head.length - tail.length).fill("0"), ...tail]
+    : head;
+  if (!groups.every((g) => /^[0-9a-f]{1,4}$/.test(g))) return null;
+  return groups.slice(0, 4).map((g) => g.padStart(4, "0")).join(":") + "/64";
+}
+
+/** The caller's address, from Cloudflare's header ONLY: it is overwritten at
+ * the edge, so a caller cannot choose it. x-forwarded-for / x-real-ip can be
+ * client-supplied and are deliberately ignored — trusting them would let a
+ * caller pick their own bucket (evading the limit) or name someone else's
+ * (locking them out). No usable header -> "unknown", a shared bucket with its
+ * own, larger limit. */
+export function clientIp(req: Request): string {
+  return normaliseIp(req.headers.get("cf-connecting-ip")) ?? "unknown";
+}
+
+type LimitResult = { allowed: true } | { allowed: false; retryAfter: number };
+
+// Per-instance counters, used ONLY while the shared (Postgres) limiter can't
+// answer. Each instance counts separately, so this is far weaker than the
+// shared limiter — but it means an outage or a missing migration is bounded
+// per connection instead of unlimited, and it never blocks a normal customer
+// (the first requests of every window always pass).
+const localHits = new Map<string, { window: number; hits: number }>();
+
+export function resetLocalRateLimits() {
+  localHits.clear();
+}
+
+function localRateLimit(buckets: { key: string; limit: number }[], windowSeconds: number): LimitResult {
+  const nowS = Date.now() / 1000;
+  const window = Math.floor(nowS / windowSeconds);
+  if (localHits.size > 2000) {
+    for (const [k, v] of localHits) if (v.window !== window) localHits.delete(k);
+    if (localHits.size > 5000) localHits.clear(); // hard memory bound
+  }
+  for (const b of buckets) {
+    let e = localHits.get(b.key);
+    if (!e || e.window !== window) {
+      e = { window, hits: 0 };
+      localHits.set(b.key, e);
+    }
+    e.hits++;
+    if (e.hits > b.limit) {
+      return { allowed: false, retryAfter: Math.max(1, Math.ceil((window + 1) * windowSeconds - nowS)) };
+    }
+  }
+  return { allowed: true };
+}
+
+/** Counts one hit against each bucket (in order, stopping at the first one
+ * that is over) in the shared Postgres limiter. If that limiter can't give a
+ * clear answer (not set up, down, slow, odd response) the per-instance
+ * counters above decide instead — a limiter fault must never stop a customer
+ * ordering, but must not mean unlimited upstream spend either. */
+export async function checkRateLimits(
+  buckets: { key: string; limit: number }[],
+  windowSeconds: number,
+  fetchImpl: typeof fetch = fetch,
+): Promise<LimitResult> {
+  const url = Deno.env.get("SUPABASE_URL");
+  const key = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
+  if (!url || !key) return { allowed: true }; // not configured (local/dev)
+  try {
+    const res = await fetchImpl(`${url}/rest/v1/rpc/check_rate_limits`, {
+      method: "POST",
+      headers: { apikey: key, authorization: `Bearer ${key}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        p_buckets: buckets.map((b) => b.key),
+        p_limits: buckets.map((b) => b.limit),
+        p_window_seconds: windowSeconds,
+      }),
+      signal: AbortSignal.timeout(2000),
+    });
+    if (!res.ok) throw new Error(`status ${res.status}`);
+    const data = await res.json();
+    const row = Array.isArray(data) ? data[0] : data;
+    if (!row || typeof row.allowed !== "boolean") throw new Error("unexpected limiter response");
+    return row.allowed ? { allowed: true } : { allowed: false, retryAfter: Number(row.retry_after_seconds) || 1 };
+  } catch (err) {
+    console.error(
+      "order-agent: shared rate limiter unavailable — using this instance's own counters:",
+      err instanceof Error ? err.message : err,
+    );
+    return localRateLimit(buckets, windowSeconds);
+  }
+}
+
+/** Constant-time string comparison for the debug token. */
+function safeEqual(a: string, b: string): boolean {
+  const enc = new TextEncoder();
+  const x = enc.encode(a);
+  const y = enc.encode(b);
+  let diff = x.length ^ y.length;
+  for (let i = 0; i < Math.max(x.length, y.length); i++) diff |= (x[i] ?? 0) ^ (y[i] ?? 0);
+  return diff === 0;
+}
+
+/** Timing/usage/provider-error detail is for the operator only: it needs the
+ * secret DEBUG_TIMING_TOKEN on the server AND the matching x-debug-token
+ * header. With no secret configured, debug output is off for everyone. */
+export function debugAllowed(req: Request): boolean {
+  const token = Deno.env.get("DEBUG_TIMING_TOKEN");
+  if (!token || req.headers.get("x-debug-timing") !== "1") return false;
+  return safeEqual(req.headers.get("x-debug-token") ?? "", token);
+}
+
+function jsonError(status: number, error: string): Response {
+  return new Response(JSON.stringify({ error }), {
+    status,
+    headers: { ...corsHeaders, "Content-Type": "application/json" },
+  });
 }
 
 export async function handler(req: Request): Promise<Response> {
   if (req.method === "OPTIONS") {
     return new Response("ok", { headers: corsHeaders });
   }
+  if (req.method !== "POST") return jsonError(405, "Method not allowed.");
 
   if (!LLM_API_KEY) {
     return new Response(
@@ -1034,7 +1200,7 @@ export async function handler(req: Request): Promise<Response> {
   // id per customer turn. Falls back to a server-generated id for calls
   // that don't send one (e.g. the debug curl probes used to measure this).
   const requestId = req.headers.get("x-request-id") ?? crypto.randomUUID().slice(0, 8);
-  const debugTiming = req.headers.get("x-debug-timing") === "1";
+  const debugTiming = debugAllowed(req);
   const timer = new RequestTimer(requestId);
   timer.mark("request_received");
 
@@ -1058,17 +1224,30 @@ export async function handler(req: Request): Promise<Response> {
     );
 
   try {
-    const body = (await req.json()) as RequestBody;
-    const { cafeId, transcript, currentOrder, history } = body;
-    if (currentOrder && Array.isArray(currentOrder.items)) cartForFailure = currentOrder;
+    // Bounded before it is parsed: cheap early refusal by declared size, then
+    // the real check on what was actually received.
+    const declared = Number(req.headers.get("content-length"));
+    if (Number.isFinite(declared) && declared > MAX_BODY_CHARS * 4) {
+      return jsonError(413, "Request is too large.");
+    }
+    const rawBody = await req.text();
+    if (rawBody.length > MAX_BODY_CHARS) return jsonError(413, "Request is too large.");
+    let body: RequestBody;
+    try {
+      body = JSON.parse(rawBody) as RequestBody;
+    } catch {
+      return jsonError(400, "Request body must be valid JSON.");
+    }
+    const { cafeId, transcript, currentOrder, history } = body ?? ({} as RequestBody);
     timer.mark("body_parsed");
 
-    if (!cafeId) {
-      return new Response(JSON.stringify({ error: "cafeId is required." }), {
-        status: 400,
-        headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
+    if (!cafeId || typeof cafeId !== "string" || cafeId.length > MAX_CAFE_ID_CHARS) {
+      return jsonError(400, "cafeId is required.");
     }
+    if (!currentOrder || !Array.isArray(currentOrder.items) || currentOrder.items.length > MAX_ORDER_LINES) {
+      return jsonError(400, `currentOrder.items must be a list of at most ${MAX_ORDER_LINES} lines.`);
+    }
+    cartForFailure = currentOrder;
 
     const menu = await fetchCafeMenu(cafeId, timer);
 
@@ -1081,6 +1260,29 @@ export async function handler(req: Request): Promise<Response> {
         }),
         { headers: { ...corsHeaders, "Content-Type": "application/json" } }
       );
+    }
+
+    // Only a café that really exists gets a bucket (so random cafeIds can't
+    // mint counter rows), and the caller's own IP is charged first, so a
+    // flooding IP is refused before it can use up the café's allowance.
+    const ip = clientIp(req);
+    if (ip === "unknown") console.warn("order-agent: no trusted client IP header on this request");
+    const limit = await checkRateLimits(
+      [
+        {
+          key: `order-agent:ip:${ip}`,
+          limit: ip === "unknown" ? intEnv("ORDER_AGENT_UNKNOWN_IP_PER_MIN", 300) : intEnv("ORDER_AGENT_IP_PER_MIN", 30),
+        },
+        { key: `order-agent:cafe:${menu.canonicalId ?? cafeId.toLowerCase()}`, limit: intEnv("ORDER_AGENT_CAFE_PER_MIN", 120) },
+      ],
+      60,
+    );
+    if (!limit.allowed) {
+      timer.log();
+      return failureResponse(RATE_LIMITED_ABUSE_REPLY, {
+        errorCode: "rate_limited",
+        retryAfterSeconds: limit.retryAfter,
+      });
     }
 
     if (menu.items.length === 0) {

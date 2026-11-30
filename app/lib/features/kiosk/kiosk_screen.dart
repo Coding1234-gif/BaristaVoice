@@ -485,6 +485,7 @@ class _KioskBody extends ConsumerWidget {
           menu: menu,
           isReviewing: kioskState.isReviewingOrder,
           isSubmitting: kioskState.isSubmittingOrder,
+          isBusy: kioskState.listeningStatus != ListeningStatus.idle,
           paymentPhase: kioskState.paymentPhase,
           paymentError: kioskState.paymentError,
           onReview: controller.beginOrderReview,

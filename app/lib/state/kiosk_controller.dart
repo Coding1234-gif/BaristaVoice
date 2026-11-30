@@ -240,8 +240,19 @@ class KioskController extends StateNotifier<KioskState> {
   /// two start-ups concurrently — `listeningStatus` is still `idle` then.
   bool _startingListen = false;
 
+  /// True while a spoken or typed turn is being captured or answered. The
+  /// cart is not stable then: the reply still to come may change it.
+  bool get _turnInFlight => state.listeningStatus != ListeningStatus.idle || _startingListen;
+
+  /// True once the order is being submitted or has been confirmed. From then
+  /// on the cart belongs to the server's canonical order, so no new
+  /// conversation turn may start: its reply would overwrite what was ordered
+  /// (and, historically, un-confirm it).
+  bool get _orderLocked =>
+      state.isSubmittingOrder || state.confirmedOrderId != null || state.paymentPhase != PaymentPhase.none;
+
   Future<void> startListening() async {
-    if (state.listeningStatus != ListeningStatus.idle || _startingListen) return;
+    if (state.listeningStatus != ListeningStatus.idle || _startingListen || _orderLocked) return;
     _startingListen = true;
     try {
       await _startListening();
@@ -407,6 +418,10 @@ class KioskController extends StateNotifier<KioskState> {
     state = state.copyWith(
       listeningStatus: ListeningStatus.thinking,
       history: [...historyBefore, customerTurn],
+      // Same as starting a spoken turn: any change the customer asks for
+      // closes an open review, so "yes" can never confirm a cart that no
+      // longer matches the summary that was read out.
+      isReviewingOrder: false,
       clearError: true,
     );
 
@@ -446,7 +461,10 @@ class KioskController extends StateNotifier<KioskState> {
       final assistantTurn = ConversationTurn(role: SpeakerRole.assistant, text: result.reply);
       state = state.copyWith(
         listeningStatus: ListeningStatus.idle,
-        order: result.order,
+        // The server echoes the status it was SENT, so a reply can only ever
+        // carry "draft". The app is the authority on whether the order has
+        // been confirmed — never let a reply take that away.
+        order: result.order.copyWith(status: state.order.status),
         assistantReply: result.reply,
         history: [...state.history, assistantTurn],
         mentionedItemIds: result.mentionedItemIds,
@@ -472,7 +490,7 @@ class KioskController extends StateNotifier<KioskState> {
   /// where the text came from.
   Future<void> submitTypedText(String text) async {
     final trimmed = text.trim();
-    if (trimmed.isEmpty || state.listeningStatus != ListeningStatus.idle) return;
+    if (trimmed.isEmpty || state.listeningStatus != ListeningStatus.idle || _orderLocked) return;
     await _submitTranscript(trimmed);
   }
 
@@ -486,7 +504,9 @@ class KioskController extends StateNotifier<KioskState> {
   /// on screen) and waits for an explicit yes/no — see [confirmOrder] and
   /// [cancelOrderReview].
   void beginOrderReview() {
-    if (state.order.isEmpty || state.isReviewingOrder) return;
+    // Not while a turn is in flight: the summary would be read from a cart
+    // the pending reply is about to change.
+    if (state.order.isEmpty || state.isReviewingOrder || _turnInFlight || _orderLocked) return;
     state = state.copyWith(isReviewingOrder: true);
     _say(buildOrderConfirmationSpeech(state.order, _menu));
   }
@@ -507,7 +527,13 @@ class KioskController extends StateNotifier<KioskState> {
   /// after a failure — the same idempotency key is reused, so a retry can
   /// never create a duplicate order.
   Future<void> confirmOrder() async {
-    if (state.order.isEmpty || state.isSubmittingOrder || state.paymentPhase != PaymentPhase.none) {
+    // A turn still in flight means the cart is not final: confirming now would
+    // create the server order from the pre-turn cart while the reply then
+    // replaces what the customer sees.
+    if (state.order.isEmpty ||
+        state.isSubmittingOrder ||
+        state.paymentPhase != PaymentPhase.none ||
+        _turnInFlight) {
       return;
     }
 
@@ -518,15 +544,17 @@ class KioskController extends StateNotifier<KioskState> {
       clearError: true,
     );
 
+    // Exactly what is sent is exactly what is marked confirmed.
+    final submitted = state.order;
     try {
       final result = await _orderSubmission.submitOrder(
         cafeId: _cafeId,
         idempotencyKey: idempotencyKey,
-        order: state.order,
+        order: submitted,
       );
 
       state = state.copyWith(
-        order: state.order.copyWith(status: OrderStatus.confirmed),
+        order: submitted.copyWith(status: OrderStatus.confirmed),
         isReviewingOrder: false,
         isSubmittingOrder: false,
         confirmedOrderId: result.orderId,
@@ -632,6 +660,9 @@ class KioskController extends StateNotifier<KioskState> {
 
   void resetOrder() {
     _paymentPollTimer?.cancel();
+    // Anything still in flight belongs to the customer who just left: its
+    // reply must not land in the next customer's fresh order.
+    _turnId++;
     state = const KioskState();
   }
 

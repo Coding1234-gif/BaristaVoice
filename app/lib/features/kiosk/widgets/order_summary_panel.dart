@@ -22,6 +22,10 @@ class OrderSummaryPanel extends StatelessWidget {
   final CafeMenu menu;
   final bool isReviewing;
   final bool isSubmitting;
+
+  /// A spoken or typed turn is still being captured or answered, so the cart
+  /// may yet change: reviewing and confirming wait until it settles.
+  final bool isBusy;
   final PaymentPhase paymentPhase;
   final String? paymentError;
   final VoidCallback onReview;
@@ -36,6 +40,7 @@ class OrderSummaryPanel extends StatelessWidget {
     required this.menu,
     required this.isReviewing,
     this.isSubmitting = false,
+    this.isBusy = false,
     this.paymentPhase = PaymentPhase.none,
     this.paymentError,
     required this.onReview,
@@ -212,7 +217,7 @@ class OrderSummaryPanel extends StatelessWidget {
                 const SizedBox(width: 12),
                 Expanded(
                   child: FilledButton(
-                    onPressed: isSubmitting ? null : onConfirmYes,
+                    onPressed: isSubmitting || isBusy ? null : onConfirmYes,
                     style: FilledButton.styleFrom(padding: const EdgeInsets.symmetric(vertical: 14)),
                     child: isSubmitting
                         ? const SizedBox(
@@ -229,7 +234,7 @@ class OrderSummaryPanel extends StatelessWidget {
             SizedBox(
               width: double.infinity,
               child: FilledButton(
-                onPressed: order.isEmpty ? null : onReview,
+                onPressed: order.isEmpty || isBusy ? null : onReview,
                 style: FilledButton.styleFrom(padding: const EdgeInsets.symmetric(vertical: 14)),
                 child: const Text("That's everything — Review & Confirm"),
               ),

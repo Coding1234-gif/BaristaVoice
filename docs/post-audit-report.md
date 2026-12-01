@@ -78,7 +78,7 @@ Every item above was re-read against the code, then the paths a business custome
 
 ## 6. What you must do to make this real (in order)
 
-1. **Run the SQL once**: `supabase/endpoint_rate_limits.sql`, then paste `supabase/tests/endpoint_rate_limits_test.sql` and confirm it prints PASS 1–5 (it rolls back; safe).
+1. **Run the SQL once**: `supabase/endpoint_rate_limits.sql`, then paste `supabase/tests/endpoint_rate_limits_test.sql` and run it: it returns a table with five rows reading `PASS 1` … `PASS 5` (any `FAIL` row says what broke). It undoes its own writes, so it is safe on a live project.
 2. **Redeploy the Edge Functions**: `order-agent`, `tts-speak`, `create-order`. *Functions first* — browsers block the new `x-request-id` header until CORS allows it.
 3. **Optional secret** `DEBUG_TIMING_TOKEN` for operator probing (send as `x-debug-token`).
 4. **Rebuild and deploy web** (`FLUTTER=/Applications/flutter/bin/flutter ./scripts/deploy_web.sh`), then **rebuild the APK** (it has the oldest code).

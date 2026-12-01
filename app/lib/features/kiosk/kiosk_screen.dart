@@ -14,6 +14,7 @@ import 'widgets/mentioned_items_strip.dart';
 import 'widgets/mic_button.dart';
 import 'widgets/order_summary_panel.dart';
 import 'widgets/typed_input_bar.dart';
+import 'widgets/voice_error_banner.dart';
 
 /// Voice is the default input (matches the app's spoken-first design), but
 /// a customer can switch to typing at any point via the toggle in
@@ -463,6 +464,12 @@ class _KioskBody extends ConsumerWidget {
                 if (ttsStatus == TtsPlaybackStatus.blocked) ...[
                   const SizedBox(height: 16),
                   const _EnableAudioBanner(),
+                ],
+                if (ttsStatus == TtsPlaybackStatus.error) ...[
+                  const SizedBox(height: 16),
+                  VoiceErrorBanner(
+                    onReplay: ref.read(ttsPlaybackControllerProvider.notifier).replayLast,
+                  ),
                 ],
                 const SizedBox(height: 28),
                 ConversationPanel(

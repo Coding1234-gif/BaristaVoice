@@ -42,8 +42,13 @@ class ElevenLabsTtsService implements TtsService {
       return bytes;
     }
 
-    throw TtsException(_messageFor(result));
+    throw TtsException(_messageFor(result), retryable: _isTransient(result.status));
   }
+
+  /// Only failures that are plausibly momentary: no connection at all (0), or
+  /// the provider briefly unavailable (502/503). Not timeouts (408/504) or
+  /// rate limits (429) — a retry would only add to the wait or the pressure.
+  static bool _isTransient(int status) => status == 0 || status == 502 || status == 503;
 
   static const String _timeoutMessage = 'The speech service took too long to respond.';
 

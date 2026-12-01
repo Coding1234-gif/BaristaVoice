@@ -29,6 +29,7 @@ class _FakeTransport implements TtsTransport {
 
 void main() {
   timeoutTests();
+  retryClassificationTests();
   group('ElevenLabsTtsService.textToSpeech', () {
     test('returns audio bytes on a successful call', () async {
       final audioBytes = Uint8List.fromList([1, 2, 3, 4]);
@@ -208,6 +209,51 @@ void timeoutTests() {
           throwsA(isA<TtsException>().having((e) => e.message, 'message', contains('took too long'))),
         );
       }
+    });
+  });
+}
+
+/// M3: only momentary failures are marked worth one retry.
+void retryClassificationTests() {
+  group('which failures are retryable', () {
+    Future<TtsException> failWith(TtsTransportResult r) async {
+      final service = ElevenLabsTtsService(_FakeTransport((_) => r));
+      try {
+        await service.textToSpeech('hi');
+      } on TtsException catch (e) {
+        return e;
+      }
+      fail('expected a TtsException');
+    }
+
+    test('no connection (0) and provider unavailable (502, 503) are retryable', () async {
+      for (final status in [0, 502, 503]) {
+        expect((await failWith(TtsTransportResult(status: status, data: null))).retryable, isTrue,
+            reason: 'status $status');
+      }
+    });
+
+    test('timeouts, rate limits, config errors and bad requests are NOT retryable', () async {
+      for (final status in [408, 504, 429, 500, 400, 401, 403, 404]) {
+        expect((await failWith(TtsTransportResult(status: status, data: null))).retryable, isFalse,
+            reason: 'status $status');
+      }
+    });
+
+    test('an empty audio response is not retryable', () async {
+      final e = await failWith(TtsTransportResult(status: 200, data: Uint8List(0)));
+      expect(e.retryable, isFalse);
+    });
+
+    test('the client-side backstop timeout is not retryable', () async {
+      final service = ElevenLabsTtsService(
+        _HangingTransport(),
+        requestTimeout: const Duration(milliseconds: 20),
+      );
+      await expectLater(
+        service.textToSpeech('hi'),
+        throwsA(isA<TtsException>().having((e) => e.retryable, 'retryable', isFalse)),
+      );
     });
   });
 }

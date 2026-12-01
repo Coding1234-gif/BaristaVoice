@@ -5,7 +5,14 @@ import 'dart:typed_data';
 /// show to the user or log; it never contains the ElevenLabs API key.
 class TtsException implements Exception {
   final String message;
-  const TtsException(this.message);
+
+  /// True for a failure that is plausibly momentary (network drop, provider
+  /// 502/503), where one more attempt is worth making. False for timeouts and
+  /// rate limits (retrying only makes them worse), configuration errors and
+  /// bad requests (retrying cannot help).
+  final bool retryable;
+
+  const TtsException(this.message, {this.retryable = false});
 
   @override
   String toString() => 'TtsException: $message';

@@ -28,6 +28,11 @@ class AgentTurnResult {
   /// diagnosis only — [reply] already carries the customer-facing wording.
   final String? errorCode;
 
+  /// The id this request was sent with (`x-request-id`); the server logs its
+  /// timing and any failure under the same id, so a line in the app's log can
+  /// be matched to the function's. Null for results built without a request.
+  final String? requestId;
+
   const AgentTurnResult({
     required this.reply,
     required this.order,
@@ -35,6 +40,7 @@ class AgentTurnResult {
     this.mentionedItemIds = const [],
     this.retryable = false,
     this.errorCode,
+    this.requestId,
   });
 }
 

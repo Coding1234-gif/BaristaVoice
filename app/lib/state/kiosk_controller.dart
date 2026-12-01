@@ -445,7 +445,7 @@ class KioskController extends StateNotifier<KioskState> {
       if (!mounted || turnId != _turnId) return;
 
       if (result.retryable) {
-        debugPrint('[agent] retryable failure: ${result.errorCode ?? "unknown"}');
+        debugPrint('[agent] retryable failure: ${result.errorCode ?? "unknown"} (request ${result.requestId ?? "?"})');
         // The server had no real answer (AI provider throttling/failure). Say
         // so, but keep the customer's own order and a clean history.
         state = state.copyWith(

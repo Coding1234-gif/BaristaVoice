@@ -15,7 +15,10 @@
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
+  // x-request-id: sent by the app so its logs and these match. Browsers only
+  // allow custom request headers that are listed here, so this function must
+  // be deployed BEFORE a web build that sends it.
+  "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type, x-request-id",
   "Access-Control-Allow-Methods": "POST, OPTIONS",
 };
 
@@ -214,7 +217,10 @@ export async function handler(
     return errorResponse(500, "ELEVENLABS_API_KEY is not configured on the server.");
   }
 
-  const requestId = req.headers.get("x-request-id") ?? crypto.randomUUID().slice(0, 8);
+  // Caller-controlled and written to logs, so reduced to id-like characters.
+  const requestId =
+    (req.headers.get("x-request-id") ?? "").replace(/[^A-Za-z0-9_-]/g, "").slice(0, 32) ||
+    crypto.randomUUID().slice(0, 8);
   const timer = new RequestTimer();
   timer.mark("request_received");
 

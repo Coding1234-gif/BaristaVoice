@@ -181,3 +181,18 @@ Deno.test("M4 review: tts-speak — unknown-IP callers get their own larger limi
     resetLocalRateLimits();
   }
 });
+
+Deno.test("request id: tts-speak echoes a log-safe id and lets browsers send the header", async () => {
+  const res = await handler(
+    new Request("https://stub.supabase.test/x", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-request-id": "app 7f[#]3a9c21" },
+      body: JSON.stringify({ text: "Hello there" }),
+    }),
+    audioFetch,
+  );
+  assertEquals(res.headers.get("X-Request-Id"), "app7f3a9c21");
+
+  const preflight = await handler(new Request("https://stub.supabase.test/x", { method: "OPTIONS" }));
+  assert(preflight.headers.get("Access-Control-Allow-Headers")!.includes("x-request-id"));
+});

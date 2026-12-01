@@ -24,7 +24,7 @@ void main() {
     fakeAsync((async) {
       Future<void>? abortSignal;
       final service = LlmOrderAgentService.withInvoker(
-        (body, abort) {
+        (body, abort, {headers = const {}}) {
           abortSignal = abort;
           return Completer<FunctionResponse>().future; // never answers
         },
@@ -53,7 +53,7 @@ void main() {
     fakeAsync((async) {
       Future<void>? abortSignal;
       final service = LlmOrderAgentService.withInvoker(
-        (body, abort) {
+        (body, abort, {headers = const {}}) {
           abortSignal = abort;
           return Future.value(FunctionResponse(status: 200, data: {
             'reply': 'One latte.',
@@ -77,7 +77,7 @@ void main() {
   });
 
   test('a structured server timeout (retryable reply) is passed through, not treated as a client timeout', () async {
-    final service = LlmOrderAgentService.withInvoker((body, abort) async => FunctionResponse(status: 200, data: {
+    final service = LlmOrderAgentService.withInvoker((body, abort, {headers = const {}}) async => FunctionResponse(status: 200, data: {
           'reply': 'Sorry, that took too long on my side. Could you try that again?',
           'order': {'items': <Object>[]},
           'needsClarification': true,

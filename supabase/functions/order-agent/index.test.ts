@@ -1285,3 +1285,96 @@ Deno.test("M4 review: the SQL cleanup is bounded, can't touch a live window, and
     assert(sql.includes("alter table public.rate_limit_hits enable row level security;"));
   }
 });
+
+// ---------------------------------------------------------------------------
+// Loose option spelling + request ids
+// ---------------------------------------------------------------------------
+
+const { canonicaliseOptions, safeRequestId } = mod;
+
+Deno.test("options: loosely spelled options are mapped to the menu's own spelling and the line is added", async () => {
+  const json = await turnWith(
+    { reply: "One large oat latte.", needsClarification: false, order: { items: [{ menuItemId: "m1", quantity: 1, size: " LARGE ", milk: "oat", temperature: "HOT", modifiers: ["extra  shot"] }], removedItemIds: [] } },
+    [],
+  );
+  assertEquals(json.rejections, undefined, "nothing was refused");
+  assertEquals(json.reply, "One large oat latte.", "the model's own reply is kept");
+  const l = json.order.items[0];
+  assertEquals([l.size, l.milk, l.temperature, l.modifiers], ["Large", "Oat", "hot", ["Extra shot"]]);
+});
+
+Deno.test("options: an exact match always wins over a loose one", () => {
+  const item = { ...makeMenu(1).items[0], sizes: [{ name: "small", priceDelta: 0 }, { name: "Small", priceDelta: 1 }] };
+  assertEquals(canonicaliseOptions({ menuItemId: item.id, quantity: 1, size: "Small" }, item).size, "Small");
+  assertEquals(canonicaliseOptions({ menuItemId: item.id, quantity: 1, size: "small" }, item).size, "small");
+});
+
+Deno.test("options: an ambiguous loose match is NOT guessed — it is refused and explained", async () => {
+  const menu = makeMenu(3);
+  menu.items[0].sizes = [{ name: "small", priceDelta: 0 }, { name: "Small", priceDelta: 1 }] as any;
+  const net = withStubbedNetwork(
+    () => new Response(JSON.stringify({ choices: [{ message: { tool_calls: [{ function: { arguments: JSON.stringify({ reply: "Small!", needsClarification: false, order: { items: [{ menuItemId: "m1", quantity: 1, size: "SMALL" }], removedItemIds: [] } }) } }] } }] }), { status: 200 }),
+    menu,
+  );
+  try {
+    const json = await (await handler(request({ cafeId: "cafe-1", transcript: "x", currentOrder: { status: "draft", items: [] }, history: [] }))).json();
+    assertEquals(json.order.items, []);
+    assert(json.reply.includes("comes in small, Small"));
+  } finally {
+    net.restore();
+  }
+});
+
+Deno.test("options: a genuinely invalid option is still refused (loosening is spelling only)", async () => {
+  const json = await turnWith(
+    { reply: "Almond latte.", needsClarification: false, order: { items: [{ menuItemId: "m1", quantity: 1, milk: "Almond" }], removedItemIds: [] } },
+    [],
+  );
+  assertEquals(json.order.items, []);
+  assert(json.reply.includes("can't be made with Almond"));
+});
+
+Deno.test("options: an existing line echoed back in different case is unchanged — no spurious change, no rejection", async () => {
+  const json = await turnWith(
+    { reply: "Anything else?", needsClarification: false, order: { items: [{ id: "line-1", menuItemId: "m1", quantity: 1, size: "large", milk: "OAT" }], removedItemIds: [] } },
+    [line("line-1", 1, { size: "Large", milk: "Oat" })],
+  );
+  assertEquals(json.rejections, undefined);
+  assertEquals(json.reply, "Anything else?");
+  assertEquals([json.order.items[0].size, json.order.items[0].milk], ["Large", "Oat"]);
+});
+
+Deno.test("options: changing an existing line's option in loose case is applied as a proper change", async () => {
+  const json = await turnWith(
+    { reply: "Soy it is.", needsClarification: false, order: { items: [{ id: "line-1", menuItemId: "m1", quantity: 1, milk: "soy" }], removedItemIds: [] } },
+    [line("line-1", 1, { milk: "Oat" })],
+  );
+  assertEquals([json.order.items[0].id, json.order.items[0].milk], ["line-1", "Soy"]);
+  assertEquals(json.reply, "Soy it is.");
+});
+
+Deno.test("request id: caller-supplied ids are made log-safe; missing or junk ones get a server id", () => {
+  assertEquals(safeRequestId("abc12345"), "abc12345");
+  assertEquals(safeRequestId("a b\nc\r[evil]"), "abcevil", "no whitespace, newlines or brackets reach the logs");
+  assertEquals(safeRequestId("x".repeat(200)).length, 32);
+  assertEquals(safeRequestId(null).length, 8);
+  assertEquals(safeRequestId("!!!!").length, 8, "nothing usable left -> generated");
+});
+
+Deno.test("request id: the id the app sends is the one in the server's timing, and CORS lets browsers send it", async () => {
+  const net = withStubbedNetwork(groqOk);
+  try {
+    const res = await handler(new Request("https://stub.supabase.test/functions/v1/order-agent", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-request-id": "app-7f3a9c21", "x-debug-timing": "1", "x-debug-token": "test-debug-token" },
+      body: validBody(),
+    }));
+    assertEquals((await res.json())._timing.requestId, "app-7f3a9c21");
+
+    const preflight = await handler(new Request("https://stub.supabase.test/functions/v1/order-agent", { method: "OPTIONS" }));
+    assert(preflight.headers.get("Access-Control-Allow-Headers")!.includes("x-request-id"),
+      "without this, a browser blocks every request that carries x-request-id");
+  } finally {
+    net.restore();
+  }
+});

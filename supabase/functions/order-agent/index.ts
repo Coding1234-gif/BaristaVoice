@@ -18,7 +18,10 @@ import { createClient } from "jsr:@supabase/supabase-js@2";
 // imports the way `supabase functions deploy` does.
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
+  // x-request-id: the app sends one per request so its logs and these match.
+  // Browsers only allow custom request headers that are listed here, so this
+  // function must be deployed BEFORE a web build that sends it.
+  "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type, x-request-id",
 };
 
 const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
@@ -860,6 +863,33 @@ export function checkProposedLine(raw: OrderItemIn, item: MenuItem): string[] {
   return reasons;
 }
 
+const normOption = (v: unknown) => String(v).trim().toLowerCase().replace(/\s+/g, " ");
+
+/** The menu's own spelling of an option the model wrote loosely ("oat",
+ * " LARGE ", "extra  shot"). An exact match always wins; otherwise a
+ * case/whitespace-insensitive match is used only if it is unambiguous. Anything
+ * else is returned untouched, so checkProposedLine still refuses it. */
+function canonicalOption(value: unknown, allowed: string[]): unknown {
+  if (typeof value !== "string" || !value.trim()) return value;
+  if (allowed.includes(value)) return value;
+  const matches = allowed.filter((a) => normOption(a) === normOption(value));
+  return matches.length === 1 ? matches[0] : value;
+}
+
+/** [raw] with every option spelled exactly as the menu item spells it. */
+export function canonicaliseOptions(raw: OrderItemIn, item: MenuItem): OrderItemIn {
+  const names = (opts?: PricedOption[]) => (opts ?? []).map((o) => o.name);
+  return {
+    ...raw,
+    size: canonicalOption(raw.size, names(item.sizes)) as OrderItemIn["size"],
+    milk: canonicalOption(raw.milk, names(item.milkOptions)) as OrderItemIn["milk"],
+    temperature: canonicalOption(raw.temperature, item.temperatureOptions ?? []) as OrderItemIn["temperature"],
+    modifiers: Array.isArray(raw.modifiers)
+      ? raw.modifiers.map((m) => canonicalOption(m, names(item.modifiers)) as string)
+      : raw.modifiers,
+  };
+}
+
 export function reconcileOrder(
   existing: OrderItemIn[] | undefined,
   proposedRaw: unknown,
@@ -904,7 +934,12 @@ export function reconcileOrder(
     return current.find((e) => !claimed.has(e) && lineSignature(e) === sig);
   };
 
-  for (const raw of proposed) {
+  for (const rawIn of proposed) {
+    // Spell options the way the menu does BEFORE matching or checking, so
+    // "oat" is the same as "Oat" everywhere below (an unchanged line echoed
+    // in different case is not a "change", and a real one isn't refused).
+    const menuForLine = menuById.get(rawIn.menuItemId);
+    const raw = menuForLine ? canonicaliseOptions(rawIn, menuForLine) : rawIn;
     const prior = findPrior(raw);
     if (prior) claimed.add(prior); // claimed at once, so a repeated id becomes a NEW line
     // The model both returned this line and listed it for removal. We can't
@@ -1175,6 +1210,14 @@ export function debugAllowed(req: Request): boolean {
   return safeEqual(req.headers.get("x-debug-token") ?? "", token);
 }
 
+/** The caller's request id, made safe to put in logs: caller-controlled, so
+ * reduced to a short run of id-like characters (no newlines or other log
+ * injection). Falls back to a server-generated id. */
+export function safeRequestId(raw: string | null): string {
+  const cleaned = (raw ?? "").replace(/[^A-Za-z0-9_-]/g, "").slice(0, 32);
+  return cleaned || crypto.randomUUID().slice(0, 8);
+}
+
 function jsonError(status: number, error: string): Response {
   return new Response(JSON.stringify({ error }), {
     status,
@@ -1199,7 +1242,7 @@ export async function handler(req: Request): Promise<Response> {
   // stages (STT/TTS) logged in the app — the client generates and sends one
   // id per customer turn. Falls back to a server-generated id for calls
   // that don't send one (e.g. the debug curl probes used to measure this).
-  const requestId = req.headers.get("x-request-id") ?? crypto.randomUUID().slice(0, 8);
+  const requestId = safeRequestId(req.headers.get("x-request-id"));
   const debugTiming = debugAllowed(req);
   const timer = new RequestTimer(requestId);
   timer.mark("request_received");

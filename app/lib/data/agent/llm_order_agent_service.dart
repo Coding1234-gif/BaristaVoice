@@ -1,6 +1,8 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
+import 'package:uuid/uuid.dart';
 
 import '../../models/menu.dart';
 import '../../models/order.dart';
@@ -20,14 +22,18 @@ class LlmOrderAgentService implements OrderAgentService {
   /// reply wins when it can.
   static const Duration defaultRequestTimeout = Duration(seconds: 20);
 
-  final Future<FunctionResponse> Function(Map<String, dynamic> body, Future<void> abortSignal) _invoke;
+  final Future<FunctionResponse> Function(
+    Map<String, dynamic> body,
+    Future<void> abortSignal, {
+    Map<String, String> headers,
+  }) _invoke;
   final Duration requestTimeout;
 
   LlmOrderAgentService(
     SupabaseClient client, {
     this.requestTimeout = defaultRequestTimeout,
-  }) : _invoke = ((body, abortSignal) =>
-            client.functions.invoke('order-agent', body: body, abortSignal: abortSignal));
+  }) : _invoke = ((body, abortSignal, {headers = const {}}) => client.functions
+            .invoke('order-agent', body: body, abortSignal: abortSignal, headers: headers));
 
   /// For tests: swaps the Supabase call for a fake transport.
   LlmOrderAgentService.withInvoker(
@@ -49,6 +55,9 @@ class LlmOrderAgentService implements OrderAgentService {
     // The abort signal makes a timed-out request actually stop (not just be
     // ignored), so an abandoned turn can't keep running or answer later.
     final abort = Completer<void>();
+    // One short id per request, sent as `x-request-id`: the function logs its
+    // timing and any failure under it, so the two logs can be matched.
+    final requestId = newRequestId();
     final FunctionResponse response;
     try {
       response = await _invoke(
@@ -59,10 +68,15 @@ class LlmOrderAgentService implements OrderAgentService {
           'history': history.map((h) => h.toJson()).toList(),
         },
         abort.future,
+        headers: {'x-request-id': requestId},
       ).timeout(requestTimeout);
     } on TimeoutException {
       if (!abort.isCompleted) abort.complete();
+      debugPrint('[agent] request $requestId timed out after ${requestTimeout.inSeconds}s');
       throw OrderAgentTimeoutException(requestTimeout);
+    } catch (e) {
+      debugPrint('[agent] request $requestId failed: ${e.runtimeType}');
+      rethrow;
     }
 
     final data = response.data as Map<String, dynamic>;
@@ -74,9 +88,13 @@ class LlmOrderAgentService implements OrderAgentService {
       mentionedItemIds: parseMentionedItemIds(data['mentionedItemIds']),
       retryable: data['retryable'] == true,
       errorCode: data['errorCode'] as String?,
+      requestId: requestId,
     );
   }
 }
+
+/// A short, log-friendly id for one request (8 hex characters).
+String newRequestId() => const Uuid().v4().substring(0, 8);
 
 /// Reads the reply's optional `mentionedItemIds` without ever failing the
 /// turn: it's a display-only hint, so a missing, non-list or partly

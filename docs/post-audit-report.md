@@ -11,9 +11,9 @@ Period: 2026-11-28 to 2026-12-01. Covers everything done since the voice-pipelin
 | Extra gaps found in the final review and fixed | **6** (section 4) |
 | Automated tests | Flutter **240 pass** · Deno: order-agent **80**, tts-speak **10**, create-order **38** — all pass |
 | Pre-existing failures (not caused by this work) | `pos-square-order-pay` tests fail to load (stale import); 8 analyzer *info* notes |
-| **Live verification** | **None yet.** Everything is tested with fakes/stubs. Nothing from H4 onward is deployed. |
+| **Live verification** | **The rate-limit SQL is verified in the real database** (2026-12-01: `endpoint_rate_limits_test.sql` returned PASS 1–5). Everything else is tested with fakes/stubs. Nothing from H4 onward is deployed. |
 
-The honest summary: the code is substantially more dependable and safer than at the audit, but **it has not yet been deployed, rebuilt or exercised against live Groq, ElevenLabs, Supabase or real devices.** Section 6 is the ordered path to get there.
+The honest summary: the code is substantially more dependable and safer than at the audit, but **apart from the rate-limit SQL, it has not yet been deployed, rebuilt or exercised against live Groq, ElevenLabs, Supabase or real devices.** Section 6 is the ordered path to get there.
 
 ## 2. What was done, finding by finding
 
@@ -56,7 +56,7 @@ Every item above was re-read against the code, then the paths a business custome
 | 3 | **Confirm and payment calls had no timeout.** A hung request left the kiosk on "submitting"/"starting checkout" forever — and my M5 lock made that state unrecoverable. | A stuck kiosk in a live café. | 35s (confirm) / 25s (payment) client timeouts that abort the request and surface the existing error/retry paths. Retrying is safe: same idempotency key; Terminal checkout is idempotent server-side. |
 | 4 | **"New order" didn't stop speech** still playing for the previous customer. | Privacy/UX between customers. | `resetOrder` stops TTS. |
 | 5 | **Provider error bodies were logged in full** and can echo request content. | Log volume and customer-content hygiene. | Truncated to 500 characters. |
-| 6 | **The rate-limit SQL had never been executed or tested.** | An untested security control is not a control. | Added `supabase/tests/endpoint_rate_limits_test.sql` (same style as your existing SQL tests): counting/blocking, café not charged for blocked callers, argument validation, **anon/authenticated denied on both function and table**, bounded cleanup. **Not yet run — see 6.** |
+| 6 | **The rate-limit SQL had never been executed or tested.** | An untested security control is not a control. | Added `supabase/tests/endpoint_rate_limits_test.sql` (same style as your existing SQL tests): counting/blocking, café not charged for blocked callers, argument validation, **anon/authenticated denied on both function and table**, bounded cleanup. **Run against the real database on 2026-12-01: all five checks passed.** |
 
 ## 5. Security posture for a B2B deployment
 
@@ -78,7 +78,7 @@ Every item above was re-read against the code, then the paths a business custome
 
 ## 6. What you must do to make this real (in order)
 
-1. **Run the SQL once**: `supabase/endpoint_rate_limits.sql`, then paste `supabase/tests/endpoint_rate_limits_test.sql` and run it: it returns a table with five rows reading `PASS 1` … `PASS 5` (any `FAIL` row says what broke). It undoes its own writes, so it is safe on a live project.
+1. ~~**Run the SQL once**~~ **Done and verified (2026-12-01).** For reference: `supabase/endpoint_rate_limits.sql`, then paste `supabase/tests/endpoint_rate_limits_test.sql` and run it: it returns a table with five rows reading `PASS 1` … `PASS 5` (any `FAIL` row says what broke). It undoes its own writes, so it is safe on a live project.
 2. **Redeploy the Edge Functions**: `order-agent`, `tts-speak`, `create-order`. *Functions first* — browsers block the new `x-request-id` header until CORS allows it.
 3. **Optional secret** `DEBUG_TIMING_TOKEN` for operator probing (send as `x-debug-token`).
 4. **Rebuild and deploy web** (`FLUTTER=/Applications/flutter/bin/flutter ./scripts/deploy_web.sh`), then **rebuild the APK** (it has the oldest code).

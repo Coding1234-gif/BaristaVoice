@@ -564,7 +564,7 @@ async function callGemini(
 
   if (!res.ok) {
     const text = await res.text();
-    console.error("Gemini API error:", res.status, text);
+    console.error("Gemini API error:", res.status, text.slice(0, 500));
     if (debugRef) {
       debugRef.info = { status: res.status, body: text.slice(0, 2000) };
       debugRef.rateLimited = res.status === 429;
@@ -658,7 +658,7 @@ export async function callGroq(
   // Shared by the first answer and the truncation retry below.
   const failHttp = async (r: Response): Promise<null> => {
     const text = await r.text();
-    console.error("Groq API error:", r.status, text);
+    console.error("Groq API error:", r.status, text.slice(0, 500));
     if (debugRef) {
       debugRef.info = { status: r.status, body: text.slice(0, 2000) };
       debugRef.rateLimited = r.status === 429;

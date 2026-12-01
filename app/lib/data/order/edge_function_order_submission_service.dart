@@ -60,6 +60,12 @@ class EdgeFunctionOrderSubmissionService implements OrderSubmissionService {
     if (result.status == 0) {
       return 'Could not reach the ordering service. Check your connection.';
     }
+    if (result.status == 408) {
+      return 'Confirming took too long. Please try again — it will not create a second order.';
+    }
+    if (result.status == 429) {
+      return 'Too many orders right now. Please wait a moment and try again.';
+    }
     return 'Could not confirm the order. Please try again.';
   }
 }

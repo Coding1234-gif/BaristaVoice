@@ -109,20 +109,40 @@ function isNonEmptyString(v: unknown): v is string {
   return typeof v === "string" && v.trim().length > 0;
 }
 
+// ---------------------------------------------------------------------------
+// Bounds. This endpoint is public (no customer login) and is the trust
+// boundary for what reaches the café's POS, so the app's own limits are
+// enforced here too rather than assumed. They match order-agent's.
+// ---------------------------------------------------------------------------
+/** A request is a few KB; this is generous headroom. */
+export const MAX_BODY_CHARS = 32_000;
+export const MAX_ORDER_LINES = 50;
+/** Per line. More than this is far more likely a mis-heard number or abuse
+ * than a real kiosk order; refused, never clamped. */
+export const MAX_LINE_QUANTITY = 20;
+export const MAX_MODIFIERS_PER_LINE = 10;
+const MAX_ID_CHARS = 100;
+const MAX_NAME_CHARS = 120;
+const MAX_OPTION_CHARS = 80;
+const MAX_SPECIAL_REQUEST_CHARS = 140;
+
 /** Cheap, non-authoritative shape check so a malformed request fails fast
  * with a clear 400 instead of a confusing database error. Deliberately does
  * NOT check menu-item identity/availability/pricing — that's
  * create_canonical_order()'s job, against real menu data, inside the same
  * transaction that writes the order. */
 export function validateRequestShape(body: CreateOrderRequestBody): ShapeValidationResult {
-  if (!isNonEmptyString(body.cafeId)) {
+  if (!isNonEmptyString(body.cafeId) || body.cafeId.length > MAX_ID_CHARS) {
     return { ok: false, error: "cafeId is required." };
   }
-  if (!isNonEmptyString(body.idempotencyKey)) {
+  if (!isNonEmptyString(body.idempotencyKey) || body.idempotencyKey.length > MAX_ID_CHARS) {
     return { ok: false, error: "idempotencyKey is required." };
   }
   if (!Array.isArray(body.items) || body.items.length === 0) {
     return { ok: false, error: "Order has no items." };
+  }
+  if (body.items.length > MAX_ORDER_LINES) {
+    return { ok: false, error: `An order can have at most ${MAX_ORDER_LINES} lines.` };
   }
 
   const items: RawOrderItem[] = [];
@@ -144,6 +164,36 @@ export function validateRequestShape(body: CreateOrderRequestBody): ShapeValidat
       item.quantity < 1
     ) {
       return { ok: false, error: "Each order item must have a positive integer quantity." };
+    }
+    if (item.quantity > MAX_LINE_QUANTITY) {
+      return { ok: false, error: `The most of one item per order is ${MAX_LINE_QUANTITY}.` };
+    }
+    if (item.menuItemId.length > MAX_ID_CHARS || item.name.length > MAX_NAME_CHARS) {
+      return { ok: false, error: "An order item's id or name is too long." };
+    }
+    for (const field of ["size", "milk", "temperature"] as const) {
+      const v = item[field];
+      if (v !== undefined && v !== null && (typeof v !== "string" || v.length > MAX_OPTION_CHARS)) {
+        return { ok: false, error: `Order item ${field} is not valid.` };
+      }
+    }
+    if (item.decaf !== undefined && item.decaf !== null && typeof item.decaf !== "boolean") {
+      return { ok: false, error: "Order item decaf is not valid." };
+    }
+    if (item.modifiers !== undefined && item.modifiers !== null) {
+      if (
+        !Array.isArray(item.modifiers) ||
+        item.modifiers.length > MAX_MODIFIERS_PER_LINE ||
+        item.modifiers.some((m) => typeof m !== "string" || m.length > MAX_OPTION_CHARS)
+      ) {
+        return { ok: false, error: "Order item modifiers are not valid." };
+      }
+    }
+    if (
+      item.specialRequest !== undefined && item.specialRequest !== null &&
+      (typeof item.specialRequest !== "string" || item.specialRequest.length > MAX_SPECIAL_REQUEST_CHARS)
+    ) {
+      return { ok: false, error: `A special request can be at most ${MAX_SPECIAL_REQUEST_CHARS} characters.` };
     }
     items.push(item);
   }
@@ -274,6 +324,52 @@ export async function resolveUnitPrices(
   });
 }
 
+/** What a menu row says an item offers, for checking a customer's selections. */
+export interface MenuItemOptionData extends MenuItemPricingData {
+  name?: string;
+  temperatureOptions?: string[];
+  decafAvailable?: boolean;
+}
+
+/** Why a selection can't be ordered, or null if every option is one the menu
+ * item really offers. Pricing silently ignores an unknown option (it adds
+ * nothing), so without this a made-up size or modifier would reach the
+ * kitchen unpriced. Items whose row wasn't returned are left to
+ * create_canonical_order(), which rejects them. */
+export function findInvalidSelection(
+  items: RawOrderItem[],
+  rows: { id: string; data: MenuItemOptionData }[],
+): string | null {
+  const byId = new Map(rows.map((r) => [r.id, r.data]));
+  const names = (opts?: { name: string }[]) => (opts ?? []).map((o) => o.name);
+  for (const item of items) {
+    const menu = byId.get(item.menuItemId as string);
+    if (!menu) continue;
+    const label = menu.name ?? (item.name as string);
+    if (typeof item.size === "string" && item.size && !names(menu.sizes).includes(item.size)) {
+      return `"${item.size}" isn't an available size for ${label}.`;
+    }
+    if (typeof item.milk === "string" && item.milk && !names(menu.milkOptions).includes(item.milk)) {
+      return `"${item.milk}" isn't an available milk for ${label}.`;
+    }
+    if (
+      typeof item.temperature === "string" && item.temperature &&
+      !(menu.temperatureOptions ?? []).includes(item.temperature)
+    ) {
+      return `"${item.temperature}" isn't an available temperature for ${label}.`;
+    }
+    if (item.decaf === true && !menu.decafAvailable) {
+      return `${label} isn't available decaf.`;
+    }
+    for (const m of Array.isArray(item.modifiers) ? item.modifiers : []) {
+      if (typeof m === "string" && !names(menu.modifiers).includes(m)) {
+        return `"${m}" isn't an available option for ${label}.`;
+      }
+    }
+  }
+  return null;
+}
+
 export interface CanonicalOrderRow {
   id: string;
   status: string;
@@ -378,6 +474,119 @@ export async function submitToPos(params: {
 }
 
 // ---------------------------------------------------------------------------
+// Abuse protection (same design as order-agent / tts-speak; each function is
+// self-contained so it can be pasted into the dashboard editor). This endpoint
+// writes orders that reach the café's POS, so an unmetered caller could flood
+// the kitchen with junk tickets. Per-IP + per-café limits, Postgres-backed
+// (supabase/endpoint_rate_limits.sql), with per-instance counters if that
+// limiter can't answer — never silently unlimited, never blocking real use.
+// ---------------------------------------------------------------------------
+
+function intEnv(name: string, fallback: number): number {
+  const n = Number(Deno.env.get(name));
+  return Number.isFinite(n) && n >= 1 ? Math.floor(n) : fallback;
+}
+
+/** IPv4 as-is; IPv6 reduced to its /64; anything else rejected. */
+export function normaliseIp(raw: string | null | undefined): string | null {
+  const s = (raw ?? "").trim().toLowerCase();
+  if (!s || s.length > 45) return null;
+  const v4 = (x: string) => {
+    const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(x);
+    if (!m) return null;
+    const o = m.slice(1).map(Number);
+    return o.every((n) => n <= 255) ? o.join(".") : null;
+  };
+  const plain = v4(s);
+  if (plain) return plain;
+  const mapped = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/.exec(s);
+  if (mapped) return v4(mapped[1]);
+  if (!s.includes(":") || !/^[0-9a-f:]+$/.test(s)) return null;
+  const halves = s.split("::");
+  if (halves.length > 2) return null;
+  const toGroups = (h: string) => (h === "" ? [] : h.split(":"));
+  const head = toGroups(halves[0]);
+  const tail = halves.length === 2 ? toGroups(halves[1]) : [];
+  if (halves.length === 1 && head.length !== 8) return null;
+  if (halves.length === 2 && head.length + tail.length > 7) return null;
+  const groups = halves.length === 2
+    ? [...head, ...Array(8 - head.length - tail.length).fill("0"), ...tail]
+    : head;
+  if (!groups.every((g) => /^[0-9a-f]{1,4}$/.test(g))) return null;
+  return groups.slice(0, 4).map((g) => g.padStart(4, "0")).join(":") + "/64";
+}
+
+/** Cloudflare's header ONLY (overwritten at the edge, so a caller can't pick
+ * it); x-forwarded-for / x-real-ip are client-settable and ignored. */
+export function clientIp(req: Request): string {
+  return normaliseIp(req.headers.get("cf-connecting-ip")) ?? "unknown";
+}
+
+type LimitResult = { allowed: true } | { allowed: false; retryAfter: number };
+
+const localHits = new Map<string, { window: number; hits: number }>();
+
+export function resetLocalRateLimits() {
+  localHits.clear();
+}
+
+function localRateLimit(buckets: { key: string; limit: number }[], windowSeconds: number): LimitResult {
+  const nowS = Date.now() / 1000;
+  const window = Math.floor(nowS / windowSeconds);
+  if (localHits.size > 2000) {
+    for (const [k, v] of localHits) if (v.window !== window) localHits.delete(k);
+    if (localHits.size > 5000) localHits.clear();
+  }
+  for (const b of buckets) {
+    let e = localHits.get(b.key);
+    if (!e || e.window !== window) {
+      e = { window, hits: 0 };
+      localHits.set(b.key, e);
+    }
+    e.hits++;
+    if (e.hits > b.limit) {
+      return { allowed: false, retryAfter: Math.max(1, Math.ceil((window + 1) * windowSeconds - nowS)) };
+    }
+  }
+  return { allowed: true };
+}
+
+export async function checkRateLimits(
+  buckets: { key: string; limit: number }[],
+  windowSeconds: number,
+  fetchImpl: typeof fetch = fetch,
+): Promise<LimitResult> {
+  if (!SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY) return { allowed: true }; // not configured (local/dev)
+  try {
+    const res = await fetchImpl(`${SUPABASE_URL}/rest/v1/rpc/check_rate_limits`, {
+      method: "POST",
+      headers: {
+        apikey: SUPABASE_SERVICE_ROLE_KEY,
+        authorization: `Bearer ${SUPABASE_SERVICE_ROLE_KEY}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        p_buckets: buckets.map((b) => b.key),
+        p_limits: buckets.map((b) => b.limit),
+        p_window_seconds: windowSeconds,
+      }),
+      signal: AbortSignal.timeout(2000),
+    });
+    if (!res.ok) throw new Error(`status ${res.status}`);
+    const data = await res.json();
+    const row = Array.isArray(data) ? data[0] : data;
+    if (!row || typeof row.allowed !== "boolean") throw new Error("unexpected limiter response");
+    return row.allowed ? { allowed: true } : { allowed: false, retryAfter: Number(row.retry_after_seconds) || 1 };
+  } catch (err) {
+    console.error(
+      "create-order: shared rate limiter unavailable — using this instance's own counters:",
+      err instanceof Error ? err.message : err,
+    );
+    return localRateLimit(buckets, windowSeconds);
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Request handler
 // ---------------------------------------------------------------------------
 
@@ -386,20 +595,59 @@ export async function handler(req: Request): Promise<Response> {
     return new Response("ok", { headers: corsHeaders });
   }
 
+  if (req.method !== "POST") return jsonResponse({ error: "Method not allowed." }, 405);
+
+  // Bounded before it is parsed.
+  const declared = Number(req.headers.get("content-length"));
+  if (Number.isFinite(declared) && declared > MAX_BODY_CHARS * 4) {
+    return jsonResponse({ error: "Request is too large." }, 413);
+  }
+  const rawBody = await req.text();
+  if (rawBody.length > MAX_BODY_CHARS) return jsonResponse({ error: "Request is too large." }, 413);
+
   let body: CreateOrderRequestBody;
   try {
-    body = (await req.json()) as CreateOrderRequestBody;
+    body = JSON.parse(rawBody) as CreateOrderRequestBody;
   } catch {
     return jsonResponse({ error: "Invalid request body." }, 400);
   }
+  if (!body || typeof body !== "object") return jsonResponse({ error: "Invalid request body." }, 400);
 
   const shape = validateRequestShape(body);
   if (!shape.ok) {
     return jsonResponse({ error: shape.error }, 400);
   }
 
+  // The caller's IP is charged first (so a flooder is refused before using up
+  // the café's allowance). A café key is spelling-independent: Postgres accepts
+  // one UUID written many ways, which must not mint extra buckets.
+  const ip = clientIp(req);
+  const limit = await checkRateLimits(
+    [
+      {
+        key: `create-order:ip:${ip}`,
+        limit: ip === "unknown" ? intEnv("CREATE_ORDER_UNKNOWN_IP_PER_MIN", 120) : intEnv("CREATE_ORDER_IP_PER_MIN", 20),
+      },
+      {
+        key: `create-order:cafe:${shape.value.cafeId.toLowerCase().replace(/[^0-9a-f]/g, "")}`,
+        limit: intEnv("CREATE_ORDER_CAFE_PER_MIN", 60),
+      },
+    ],
+    60,
+  );
+  if (!limit.allowed) {
+    return new Response(
+      JSON.stringify({ error: "Too many orders right now. Please wait a moment and try again." }),
+      {
+        status: 429,
+        headers: { ...corsHeaders, "Content-Type": "application/json", "Retry-After": String(limit.retryAfter) },
+      },
+    );
+  }
+
   const adminClient = createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY);
 
+  let menuRows: { id: string; data: MenuItemOptionData }[] = [];
   const unitPrices = await resolveUnitPrices(shape.value.items, async (ids) => {
     const { data, error } = await adminClient
       .from("menu_items")
@@ -410,8 +658,14 @@ export async function handler(req: Request): Promise<Response> {
       console.error("create-order: could not fetch menu items for pricing", error);
       return [];
     }
-    return (data ?? []) as { id: string; data: MenuItemPricingData }[];
+    menuRows = (data ?? []) as { id: string; data: MenuItemOptionData }[];
+    return menuRows;
   });
+
+  // Every selection must be something the menu item really offers — pricing
+  // alone would let an unknown option through unpriced.
+  const invalid = findInvalidSelection(shape.value.items, menuRows);
+  if (invalid) return jsonResponse({ error: invalid }, 400);
 
   const { data: rpcRows, error: rpcError } = await adminClient
     .rpc("create_canonical_order", { payload: buildRpcPayload(shape.value, unitPrices) });

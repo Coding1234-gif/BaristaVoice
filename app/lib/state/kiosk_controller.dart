@@ -663,6 +663,8 @@ class KioskController extends StateNotifier<KioskState> {
     // Anything still in flight belongs to the customer who just left: its
     // reply must not land in the next customer's fresh order.
     _turnId++;
+    // ...and so must anything still being SPOKEN to them.
+    unawaited(_tts.stop());
     state = const KioskState();
   }
 

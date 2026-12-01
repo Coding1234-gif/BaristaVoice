@@ -55,6 +55,9 @@ class EdgeFunctionPaymentService implements PaymentService {
     if (result.status == 0) {
       return 'Could not reach the payment service. Check your connection.';
     }
+    if (result.status == 408) {
+      return 'The payment service took too long to respond. Please try again.';
+    }
     return 'Could not complete the payment. Please try again.';
   }
 }

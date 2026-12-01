@@ -67,7 +67,7 @@ begin
         if v_hits <> 3 then
             raise exception 'FAIL 2: café bucket was charged for blocked calls (hits=%, expected 3)', v_hits;
         end if;
-        lines := lines || 'PASS 2: blocked callers do not use up the café allowance';
+        lines := array_append(lines, 'PASS 2: blocked callers do not use up the café allowance'::text);
 
         -- 3. argument validation ---------------------------------------------
         begin
@@ -82,7 +82,7 @@ begin
         exception when others then
             if sqlerrm not like '%invalid rate-limit arguments%' then raise; end if;
         end;
-        lines := lines || 'PASS 3: invalid arguments are rejected';
+        lines := array_append(lines, 'PASS 3: invalid arguments are rejected'::text);
 
         -- 4. privileges: every statement must be DENIED for these roles -------
         foreach role_name in array array['anon', 'authenticated'] loop
@@ -105,7 +105,7 @@ begin
                 end if;
             end loop;
         end loop;
-        lines := lines || 'PASS 4: anon and authenticated cannot call the limiter or read/write its table';
+        lines := array_append(lines, 'PASS 4: anon and authenticated cannot call the limiter or read/write its table'::text);
 
         -- 5. housekeeping --------------------------------------------------
         delete from public.rate_limit_hits;

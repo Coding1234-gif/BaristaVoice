@@ -484,7 +484,10 @@ export function buildOpenAiTool(itemIds: string[]) {
                   properties: {
                     id: { type: ["string", "null"] },
                     menuItemId: { type: "string", enum: itemIds },
-                    quantity: { type: "integer", minimum: 1, maximum: MAX_LINE_QUANTITY },
+                    // No minimum/maximum here: Groq would reject the WHOLE
+                    // call ("fifty lattes" -> a generic failure) instead of
+                    // letting reconcileOrder refuse that line and say why.
+                    quantity: { type: "integer" },
                     size: { type: ["string", "null"] },
                     milk: { type: ["string", "null"] },
                     temperature: { type: ["string", "null"] },
@@ -493,14 +496,15 @@ export function buildOpenAiTool(itemIds: string[]) {
                     // instead of `false` — must accept both since
                     // validateAndEnrich already treats null as falsy.
                     decaf: { type: ["boolean", "null"] },
-                    modifiers: { type: "array", items: { type: "string" } },
+                    // The model also sends null for "no modifiers".
+                    modifiers: { type: ["array", "null"], items: { type: "string" } },
                     specialRequest: { type: ["string", "null"] },
                   },
                   required: ["menuItemId", "quantity"],
                 },
               },
               removedItemIds: {
-                type: "array",
+                type: ["array", "null"],
                 items: { type: "string" },
                 description: "ids of CURRENT ORDER lines the customer asked to remove or replace.",
               },
@@ -508,7 +512,7 @@ export function buildOpenAiTool(itemIds: string[]) {
             required: ["items", "removedItemIds"],
           },
           mentionedItemIds: {
-            type: "array",
+            type: ["array", "null"],
             items: { type: "string", enum: itemIds },
             description: "IDs of menu items this reply is about — see the system prompt's \"Showing items on screen\" rule.",
           },

@@ -980,9 +980,29 @@ Deno.test("H5b: an invalid quantity on a new line adds nothing; on an existing l
   assert(huge.reply.includes("couldn't change Item 1"));
 });
 
-Deno.test("H5b: the tool schema caps quantity at the same maximum the server enforces", () => {
-  const q = (buildOpenAiTool(["m1"]) as any).function.parameters.properties.order.properties.items.items.properties.quantity;
-  assertEquals([q.minimum, q.maximum], [1, MAX_LINE_QUANTITY]);
+// Groq validates tool calls against this schema and rejects the whole call on
+// any mismatch, so it must accept what the server can handle by itself.
+Deno.test("the tool schema leaves quantity limits to the server and accepts null lists", () => {
+  const params = (buildOpenAiTool(["m1"]) as any).function.parameters.properties;
+  const line = params.order.properties.items.items.properties;
+  assertEquals(line.quantity, { type: "integer" });
+  for (const list of [line.modifiers, params.order.properties.removedItemIds, params.mentionedItemIds]) {
+    assertEquals(list.type, ["array", "null"]);
+  }
+});
+
+Deno.test("fifty lattes with null modifiers is refused with the limit, not a generic failure", async () => {
+  const body = await turnWith(
+    {
+      reply: "Fifty coming up.",
+      needsClarification: false,
+      order: { items: [{ menuItemId: "m1", quantity: MAX_LINE_QUANTITY + 30, modifiers: null }], removedItemIds: null },
+      mentionedItemIds: null,
+    },
+    [],
+  );
+  assertEquals(body.order.items, []);
+  assert(body.reply.includes(`from 1 to ${MAX_LINE_QUANTITY}`), body.reply);
 });
 
 Deno.test("H5b: cards — a rejected item gets no card; a normal turn keeps the model's cards; cards never alter the cart", async () => {

@@ -26,7 +26,11 @@ const corsHeaders = {
 const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
 const SUPABASE_ANON_KEY = Deno.env.get("SUPABASE_ANON_KEY")!;
 const SUPABASE_SERVICE_ROLE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
-const GEMINI_API_KEY = Deno.env.get("LLM_API_KEY");
+// Extraction is always Gemini, independent of the order-agent's LLM_PROVIDER, so
+// it has its own secret. LLM_API_KEY is only a fallback while the order agent is
+// also on Gemini; if it is on another provider, that key would be rejected here.
+const GEMINI_API_KEY = Deno.env.get("GEMINI_API_KEY") ??
+  ((Deno.env.get("LLM_PROVIDER") ?? "gemini") === "gemini" ? Deno.env.get("LLM_API_KEY") : undefined);
 const GEMINI_MODEL = Deno.env.get("EXTRACTOR_MODEL") ?? "gemini-3.6-flash";
 
 interface RequestBody {
@@ -154,7 +158,7 @@ Deno.serve(async (req) => {
   }
 
   if (!GEMINI_API_KEY) {
-    return jsonResponse({ error: "LLM_API_KEY is not configured on the server." }, 500);
+    return jsonResponse({ error: "GEMINI_API_KEY is not configured on the server." }, 500);
   }
 
   const authHeader = req.headers.get("Authorization");

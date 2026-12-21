@@ -828,7 +828,7 @@ begin
 end;
 $$;
 
-revoke all on function public.next_order_number(uuid) from public;
+revoke all on function public.next_order_number(uuid) from public, anon, authenticated;
 grant execute on function public.next_order_number(uuid) to service_role;
 
 
@@ -1268,7 +1268,7 @@ $$;
 
 revoke all
 on function public.create_canonical_order(jsonb)
-from public;
+from public, anon, authenticated;
 
 grant execute
 on function public.create_canonical_order(jsonb)
@@ -1353,6 +1353,9 @@ using (
     cafe_id = public.current_cafe_id()
 );
 
+
+-- A live "public read/write" rule reached every café's rows.
+drop policy if exists "public read/write menu_uploads" on public.menu_uploads;
 
 -- ============================================================
 -- MENU ITEM POLICIES
@@ -1499,6 +1502,9 @@ using (
     )
 );
 
+
+-- A live "public read/write" rule reached every café's rows.
+drop policy if exists "public read/write order_items" on public.order_items;
 
 -- ============================================================
 -- ORDER ITEM MODIFIER POLICIES
@@ -1977,7 +1983,7 @@ as $$
 $$;
 
 revoke all on function public.calculate_cafe_usage(uuid, timestamptz, timestamptz)
-from public;
+from public, anon, authenticated;
 
 grant execute
 on function public.calculate_cafe_usage(uuid, timestamptz, timestamptz)

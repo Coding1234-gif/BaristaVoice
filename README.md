@@ -89,6 +89,8 @@ commands below are run from the `app/` directory.
 4. Under **Edge Functions → Secrets** (shared across all functions), set:
    - `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY` — Project Settings → API.
    - `LLM_PROVIDER` (`gemini` or `groq`) and `LLM_API_KEY` — that provider's key.
+   - `GEMINI_API_KEY` — a Gemini key for menu extraction, which always uses Gemini
+     (needed when `LLM_PROVIDER` is `groq`).
    - `ELEVENLABS_API_KEY`, `ELEVENLABS_VOICE_ID` — see [Text-to-speech](#text-to-speech).
    - `SQUARE_ENVIRONMENT` (`sandbox` or `production`) — see
      [POS payments (Square)](#pos-payments-square).

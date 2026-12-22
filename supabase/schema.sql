@@ -1,3 +1,6 @@
+-- OUT OF DATE. This file no longer matches the live database. To set up a new
+-- project use supabase/baseline/ (see README "Database setup"). Kept for the
+-- history in its comments.
 -- ============================================================
 -- BARISTAVOICE — MULTI-POS MVP DATABASE SCHEMA
 -- Supabase / PostgreSQL

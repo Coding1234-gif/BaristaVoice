@@ -67,11 +67,7 @@ Android SDK and emulators). Run `flutter doctor` to check everything is set up. 
 commands below are run from the `app/` directory.
 
 1. `cd app && flutter pub get`
-2. Create a Supabase project, then run [`supabase/schema.sql`](supabase/schema.sql) against it —
-   paste its full contents into the Supabase Dashboard's **SQL Editor** and run it. It's written to
-   be safe to re-run any number of times (drops/recreates functions, triggers, and policies before
-   redefining them) — see [Keeping the database in sync](#keeping-the-database-in-sync) if you want
-   to verify a change actually landed.
+2. Create a new Supabase project and set up the database (see [Database setup](#database-setup)).
 3. Deploy the Edge Functions: in the Dashboard, open **Edge Functions → Create a new function**
    for each folder under [`supabase/functions/`](supabase/functions/) (`create-order`, `order-agent`,
    `menu-extractor`, `tts-speak`, `menu-square-sync`, `pos-square-sync`, `pos-square-order-submit`,
@@ -191,21 +187,35 @@ secrets. Also set `SQUARE_VERSION` explicitly (e.g. `2026-08-19`) rather than re
 per-function default — different Square functions in this repo currently fall back to different
 default API versions if it's left unset.
 
-### Keeping the database in sync
+### Database setup
 
-`supabase/schema.sql` is the source of truth (see its own header comment) — you always push by
-re-running the whole file in the SQL Editor, and it's written to be idempotent (drops/recreates
-functions, triggers, and policies rather than assuming a fresh database). To check that what's
-*actually deployed* still matches this file, without needing the Supabase CLI:
+The database is defined by [`supabase/baseline/`](supabase/baseline/), taken from the live project.
+On a **new, empty** project, run these in the Dashboard's **SQL Editor**, in order:
+
+1. [`01_public_schema.sql`](supabase/baseline/01_public_schema.sql): tables, functions, security rules and grants.
+2. [`02_outside_public.sql`](supabase/baseline/02_outside_public.sql): storage buckets and rules, Realtime, extensions.
+3. [`signup_and_policies_test.sql`](supabase/tests/signup_and_policies_test.sql): every line should say `PASS`.
+
+Do not run `01` on a project that already has these tables. Vault secrets, Edge Function secrets,
+Auth settings and data are not included.
+
+**After changing the live database,** refresh the copy so the repo does not drift:
 
 ```bash
-pg_dump "<connection string from Project Settings → Database>" --schema-only --no-owner --no-privileges > /tmp/live_schema.sql
-diff /tmp/live_schema.sql supabase/schema.sql
+/opt/homebrew/opt/postgresql@17/bin/pg_dump "<Session pooler connection string, without the password>" --schema-only --schema=public -f supabase/live_schema.sql
 ```
 
-If you do use the Supabase CLI, [`supabase/config.toml`](supabase/config.toml) links this repo to
-CLI commands (`supabase link`, `supabase db diff --linked`, `supabase functions deploy --all`) —
-it's optional and does nothing if you never install the CLI.
+```bash
+python3 supabase/baseline/make_baseline.py supabase/live_schema.sql
+```
+
+```bash
+bash supabase/tests/rebuild_test.sh
+```
+
+Changes outside the `public` schema are listed by
+[`capture_outside_public.sql`](supabase/capture_outside_public.sql); copy them into `02` by hand.
+`supabase/schema.sql` is the older hand-written file and is out of date.
 
 ### Running the app
 

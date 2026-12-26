@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -41,6 +42,10 @@ enum PaymentPhase {
 
   /// `pos-square-order-pay` confirmed the payment captured.
   paid,
+
+  /// The order was saved but never reached the café's till, so no payment can
+  /// be taken here: the customer needs a member of staff.
+  notSent,
 
   /// Starting the checkout failed, a poll returned a hard failure, or
   /// polling timed out without a payment. [KioskState.paymentError] carries
@@ -197,6 +202,9 @@ class KioskController extends StateNotifier<KioskState> {
   static const Duration _paymentPollInterval = Duration(seconds: 2);
 
   Timer? _paymentPollTimer;
+
+  /// The cart that [KioskState.pendingIdempotencyKey] was issued for.
+  String? _pendingCart;
 
   KioskController(
     this._speech,
@@ -524,8 +532,10 @@ class KioskController extends StateNotifier<KioskState> {
   /// create_canonical_order() in schema.sql) and, if that succeeds, the
   /// server automatically attempts POS submission. Only a server response
   /// makes the order final; nothing here is optimistic. Safe to call again
-  /// after a failure — the same idempotency key is reused, so a retry can
-  /// never create a duplicate order.
+  /// after a failure — an unchanged cart reuses the same idempotency key, so a
+  /// retry can never create a duplicate order. An edited cart gets a new key:
+  /// reusing the old one would return the OLD order if the server had in fact
+  /// created it.
   Future<void> confirmOrder() async {
     // A turn still in flight means the cart is not final: confirming now would
     // create the server order from the pre-turn cart while the reply then
@@ -537,7 +547,10 @@ class KioskController extends StateNotifier<KioskState> {
       return;
     }
 
-    final idempotencyKey = state.pendingIdempotencyKey ?? _uuid.v4();
+    final cart = jsonEncode(state.order.items.map((e) => e.toJson()).toList());
+    final idempotencyKey =
+        cart == _pendingCart ? state.pendingIdempotencyKey ?? _uuid.v4() : _uuid.v4();
+    _pendingCart = cart;
     state = state.copyWith(
       isSubmittingOrder: true,
       pendingIdempotencyKey: idempotencyKey,
@@ -566,12 +579,13 @@ class KioskController extends StateNotifier<KioskState> {
       if (result.sentToPos) {
         unawaited(_beginPayment(result.orderId));
       } else {
+        state = state.copyWith(paymentPhase: PaymentPhase.notSent);
         _say(buildOrderConfirmedSpeech(result.posStatus));
       }
     } catch (_) {
       // The order was NOT created — leave the order itself untouched (still
-      // editable) so the customer can simply tap confirm again, reusing the
-      // same idempotency key above.
+      // editable) so the customer can simply tap confirm again (see above for
+      // which idempotency key that uses).
       state = state.copyWith(
         isSubmittingOrder: false,
         isReviewingOrder: false,
@@ -598,6 +612,7 @@ class KioskController extends StateNotifier<KioskState> {
     try {
       await _payment.startTerminalCheckout(orderId: orderId);
     } catch (e) {
+      if (!_isCurrentOrder(orderId)) return;
       final message = e is PaymentServiceException
           ? e.message
           : 'Could not start payment. Please try again.';
@@ -605,44 +620,52 @@ class KioskController extends StateNotifier<KioskState> {
       _say(buildPaymentFailedSpeech(message));
       return;
     }
+    if (!_isCurrentOrder(orderId)) return;
 
     state = state.copyWith(paymentPhase: PaymentPhase.awaitingPayment);
     _say(paymentPendingSpeech);
     _startPollingForPayment(orderId);
   }
 
+  /// False once the customer has moved on (New order) or the controller is
+  /// gone: a late payment response must not land on someone else's screen.
+  bool _isCurrentOrder(String orderId) => mounted && state.confirmedOrderId == orderId;
+
   /// Polls `pos-square-order-pay` (via [_payment]) until it reports the
-  /// payment captured, a hard failure, or the attempt budget runs out.
-  /// Every exit path cancels [_paymentPollTimer] first — this must never be
-  /// left running once the controller has moved past [PaymentPhase.awaitingPayment].
+  /// payment captured, a hard failure, or the attempt budget runs out. A
+  /// passing problem (timeout, busy server) is not a failed payment: polling
+  /// carries on. One request at a time, so an older reply can never overtake
+  /// a newer one.
   void _startPollingForPayment(String orderId) {
     var attempts = 0;
+    var inFlight = false;
     _paymentPollTimer = Timer.periodic(_paymentPollInterval, (timer) async {
       attempts++;
+      if (inFlight) return;
+      inFlight = true;
 
-      final PaymentPollResult result;
+      PaymentPollResult? result;
+      PaymentServiceException? hardFailure;
       try {
         result = await _payment.checkPayment(orderId: orderId);
+      } on PaymentServiceException catch (e) {
+        if (!e.retryable) hardFailure = e;
       } catch (e) {
-        timer.cancel();
-        final message = e is PaymentServiceException
-            ? e.message
-            : 'Could not confirm payment. Please try again.';
-        state = state.copyWith(paymentPhase: PaymentPhase.failed, paymentError: message);
-        _say(buildPaymentFailedSpeech(message));
-        return;
+        debugPrint('[payment] check failed, will retry: $e');
       }
+      inFlight = false;
+      if (!timer.isActive || !_isCurrentOrder(orderId)) return;
 
-      if (result.paid) {
+      if (result?.paid ?? false) {
         timer.cancel();
         state = state.copyWith(paymentPhase: PaymentPhase.paid);
         _say(paymentSucceededSpeech);
         return;
       }
 
-      if (attempts >= _paymentPollMaxAttempts) {
+      if (hardFailure != null || attempts >= _paymentPollMaxAttempts) {
         timer.cancel();
-        const message = 'That took too long. Please try again.';
+        final message = hardFailure?.message ?? paymentUnconfirmedMessage;
         state = state.copyWith(paymentPhase: PaymentPhase.failed, paymentError: message);
         _say(buildPaymentFailedSpeech(message));
       }

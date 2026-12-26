@@ -28,7 +28,12 @@ class PaymentPollResult {
 
 class PaymentServiceException implements Exception {
   final String message;
-  const PaymentServiceException(this.message);
+
+  /// True when asking again may well succeed, so this says nothing about
+  /// whether the customer has paid.
+  final bool retryable;
+
+  const PaymentServiceException(this.message, {this.retryable = false});
   @override
   String toString() => 'PaymentServiceException: $message';
 }

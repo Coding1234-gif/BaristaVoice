@@ -155,6 +155,19 @@ void main() {
       expect(result.status, 'COMPLETED');
     });
 
+    test('errors that may pass are marked retryable; refusals are not', () async {
+      for (final (status, retryable) in [
+        (0, true), (408, true), (409, true), (429, true), (500, true), (502, true),
+        (400, false), (401, false), (403, false), (404, false),
+      ]) {
+        final transport = _FakeTransport((_, _) => PaymentTransportResult(status: status, data: null));
+        await expectLater(
+          EdgeFunctionPaymentService(transport).checkPayment(orderId: 'order-1'),
+          throwsA(isA<PaymentServiceException>().having((e) => e.retryable, 'retryable for $status', retryable)),
+        );
+      }
+    });
+
     test('the "no authorized Terminal payment yet" 409 currently throws — the customer just hasn\'t paid yet, '
         'but the function reports it as an error rather than a normal 200', () async {
       final transport = _FakeTransport(

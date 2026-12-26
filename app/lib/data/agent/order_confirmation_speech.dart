@@ -15,18 +15,27 @@ String buildOrderConfirmationSpeech(Order order, CafeMenu menu) {
   return "Just to confirm: $items. Your total is $total. Is that correct?";
 }
 
+/// Shown and spoken when the order was saved but did not reach the till.
+const String orderNotSentMessage =
+    "Sorry, that's confirmed here but it didn't reach the till. "
+    "Please speak to a member of staff to order and pay.";
+
+/// Shown when payment could not be confirmed either way in time.
+const String paymentUnconfirmedMessage =
+    "I couldn't confirm your payment. Please ask a member of staff before paying again.";
+
 /// What to speak once the server has actually finished creating the order —
 /// never before, and never claiming more than the backend reported.
 /// [posStatus] is whatever `pos-square-order-submit` returned (via
 /// `OrderSubmissionResult.posStatus`); only `'sent_to_pos'` means the order
 /// genuinely reached the café's POS. Every other value — `pos_failed`, no
-/// connection, or null — still means the order itself is safely confirmed
-/// and persisted, so this never says anything false, just less specific.
+/// connection, or null — means the order is saved but no one will make it or
+/// take payment unless the customer speaks to staff, so this says so.
 String buildOrderConfirmedSpeech(String? posStatus) {
   if (posStatus == 'sent_to_pos') {
     return "Great, that's confirmed and sent to the kitchen! We'll get started on it right away.";
   }
-  return "Great, that's confirmed! We'll get started on it right away.";
+  return orderNotSentMessage;
 }
 
 /// Spoken (and shown) when the server-side confirm call itself fails — the

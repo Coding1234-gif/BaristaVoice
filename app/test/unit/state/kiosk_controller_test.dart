@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:fake_async/fake_async.dart';
@@ -40,6 +41,7 @@ class _SilentTtsService implements TtsService {
 class _FakeOrderSubmissionService implements OrderSubmissionService {
   final OrderSubmissionResult Function() respond;
   int callCount = 0;
+  final List<String> keys = [];
 
   _FakeOrderSubmissionService(this.respond);
 
@@ -50,6 +52,7 @@ class _FakeOrderSubmissionService implements OrderSubmissionService {
     required Order order,
   }) async {
     callCount++;
+    keys.add(idempotencyKey);
     return respond();
   }
 }
@@ -204,6 +207,139 @@ void main() {
         // No further polling after giving up.
         async.elapse(const Duration(seconds: 20));
         expect(payment.checkPaymentCallCount, attemptsMade);
+      });
+    });
+  });
+
+  /// Confirms an order and returns the controller with polling under way.
+  KioskController confirmed(FakeAsync async, _FakePaymentService payment) {
+    final controller = buildController(
+      orderSubmission: _FakeOrderSubmissionService(sentToPosResult),
+      payment: payment,
+    );
+    controller.state = controller.state.copyWith(order: order);
+    controller.confirmOrder();
+    async.flushMicrotasks();
+    return controller;
+  }
+
+  group('payment polling — a passing problem is not a failed payment', () {
+    test('keeps polling after a retryable error and still sees the payment', () {
+      fakeAsync((async) {
+        final payment = _FakePaymentService()
+          ..onCheckPayment = (orderId, attempt) async {
+            if (attempt < 3) throw const PaymentServiceException('busy', retryable: true);
+            return const PaymentPollResult(paid: true);
+          };
+        final controller = confirmed(async, payment);
+
+        async.elapse(const Duration(seconds: 4));
+        expect(controller.state.paymentPhase, PaymentPhase.awaitingPayment);
+        async.elapse(const Duration(seconds: 2));
+        expect(controller.state.paymentPhase, PaymentPhase.paid);
+      });
+    });
+
+    test('stops at once on an error that asking again cannot fix', () {
+      fakeAsync((async) {
+        final payment = _FakePaymentService()
+          ..onCheckPayment = (_, _) async => throw const PaymentServiceException('Order not found.');
+        final controller = confirmed(async, payment);
+
+        async.elapse(const Duration(seconds: 10));
+        expect(controller.state.paymentPhase, PaymentPhase.failed);
+        expect(payment.checkPaymentCallCount, 1);
+      });
+    });
+
+    test('tells the customer to ask staff before paying again when it gives up', () {
+      fakeAsync((async) {
+        final controller = confirmed(async, _FakePaymentService());
+        async.elapse(const Duration(seconds: 90));
+        expect(controller.state.paymentError, contains('before paying again'));
+      });
+    });
+
+    test('never has two checks in flight at once', () {
+      fakeAsync((async) {
+        final reply = Completer<PaymentPollResult>();
+        final payment = _FakePaymentService()..onCheckPayment = (_, _) => reply.future;
+        final controller = confirmed(async, payment);
+
+        async.elapse(const Duration(seconds: 20));
+        expect(payment.checkPaymentCallCount, 1);
+        reply.complete(const PaymentPollResult(paid: true));
+        async.elapse(const Duration(seconds: 2));
+        expect(controller.state.paymentPhase, PaymentPhase.paid);
+      });
+    });
+
+    test('a reply that arrives after New order does not reach the next customer', () {
+      fakeAsync((async) {
+        final reply = Completer<PaymentPollResult>();
+        final payment = _FakePaymentService()..onCheckPayment = (_, _) => reply.future;
+        final controller = confirmed(async, payment);
+        async.elapse(const Duration(seconds: 2));
+
+        controller.resetOrder();
+        reply.complete(const PaymentPollResult(paid: true));
+        async.flushMicrotasks();
+
+        expect(controller.state.paymentPhase, PaymentPhase.none);
+        expect(controller.state.confirmedOrderId, isNull);
+      });
+    });
+  });
+
+  group('order that never reached the till', () {
+    test('asks the customer to see staff and takes no payment', () {
+      fakeAsync((async) {
+        final payment = _FakePaymentService();
+        final controller = buildController(
+          orderSubmission: _FakeOrderSubmissionService(() => const OrderSubmissionResult(
+                orderId: 'order-1',
+                orderStatus: 'pos_failed',
+                total: 4.25,
+                posStatus: 'pos_failed',
+              )),
+          payment: payment,
+        );
+        controller.state = controller.state.copyWith(order: order);
+        controller.confirmOrder();
+        async.flushMicrotasks();
+
+        expect(controller.state.paymentPhase, PaymentPhase.notSent);
+        expect(payment.startCheckoutCallCount, 0);
+
+        controller.resetOrder();
+        expect(controller.state.paymentPhase, PaymentPhase.none);
+      });
+    });
+  });
+
+  group('idempotency key after a failed confirm', () {
+    test('an unchanged cart reuses the key; an edited cart gets a new one', () {
+      fakeAsync((async) {
+        final orderSubmission = _FakeOrderSubmissionService(
+          () => throw const OrderSubmissionException('timed out'),
+        );
+        final controller = buildController(orderSubmission: orderSubmission, payment: _FakePaymentService());
+        controller.state = controller.state.copyWith(order: order);
+
+        controller.confirmOrder();
+        async.flushMicrotasks();
+        controller.confirmOrder();
+        async.flushMicrotasks();
+
+        controller.state = controller.state.copyWith(
+          order: Order(items: [OrderItem(menuItemId: 'latte', name: 'Latte', quantity: 2)]),
+        );
+        controller.confirmOrder();
+        async.flushMicrotasks();
+
+        final keys = orderSubmission.keys;
+        expect(keys[1], keys[0]);
+        expect(keys[2], isNot(keys[0]));
       });
     });
   });

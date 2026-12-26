@@ -467,14 +467,15 @@ export async function handler(req: Request): Promise<Response> {
         tender?.payment_id,
     );
 
+    // The customer has not paid yet. This is the normal answer while the
+    // kiosk polls, so it must not look like a failure.
     if (!authorizedTender) {
-      return jsonResponse(
-        {
-          error:
-            "No authorized Terminal payment was found for this Square order.",
-        },
-        409,
-      );
+      return jsonResponse({
+        orderId,
+        squareOrderId,
+        paymentStatus: "PENDING",
+        orderStatus: currentOrder.state,
+      });
     }
 
     const paymentId =

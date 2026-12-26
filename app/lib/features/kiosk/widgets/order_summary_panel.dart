@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 
+import '../../../data/agent/order_confirmation_speech.dart' show orderNotSentMessage;
 import '../../../models/menu.dart';
 import '../../../models/order.dart';
 import '../../../state/kiosk_controller.dart' show PaymentPhase;
@@ -338,6 +339,31 @@ class _PaymentSection extends StatelessWidget {
               ),
             ],
           ),
+        );
+
+      case PaymentPhase.notSent:
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(16),
+              decoration: BoxDecoration(
+                color: theme.colorScheme.errorContainer,
+                borderRadius: BorderRadius.circular(12),
+              ),
+              child: Text(
+                orderNotSentMessage,
+                style: theme.textTheme.bodyMedium?.copyWith(color: theme.colorScheme.onErrorContainer),
+              ),
+            ),
+            const SizedBox(height: 12),
+            FilledButton(
+              onPressed: onNewOrder,
+              style: FilledButton.styleFrom(padding: const EdgeInsets.symmetric(vertical: 14)),
+              child: const Text('Start a New Order'),
+            ),
+          ],
         );
 
       case PaymentPhase.paid:

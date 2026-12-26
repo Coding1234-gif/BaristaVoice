@@ -44,7 +44,13 @@ class EdgeFunctionPaymentService implements PaymentService {
       );
     }
 
-    throw PaymentServiceException(_messageFor(result));
+    // 400/401/403/404 will not change by asking again. Anything else (no
+    // connection, timeout, rate limit, server or Square trouble, and the 409
+    // that older deployments send for "not paid yet") might.
+    throw PaymentServiceException(
+      _messageFor(result),
+      retryable: !const {400, 401, 403, 404}.contains(result.status),
+    );
   }
 
   String _messageFor(PaymentTransportResult result) {

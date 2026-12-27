@@ -1,3 +1,6 @@
 
 # Raw database export; supabase/baseline/ is generated from it.
 supabase/live_schema.sql
+
+# Output of the Square sandbox probe.
+supabase/sandbox/probe_results.json

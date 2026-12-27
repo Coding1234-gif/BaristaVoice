@@ -155,6 +155,19 @@ void main() {
       expect(result.status, 'COMPLETED');
     });
 
+    // The checkout function answers like this when the order is already paid;
+    // the app must carry on to polling, not show a failure.
+    test('an already-paid reply from the checkout function is not an error', () async {
+      final transport = _FakeTransport(
+        (_, _) => const PaymentTransportResult(
+          status: 200,
+          data: {'orderId': 'order-1', 'checkoutId': '', 'status': 'COMPLETED', 'alreadyPaid': true},
+        ),
+      );
+      final result = await EdgeFunctionPaymentService(transport).startTerminalCheckout(orderId: 'order-1');
+      expect(result.checkoutStatus, 'COMPLETED');
+    });
+
     test('errors that may pass are marked retryable; refusals are not', () async {
       for (final (status, retryable) in [
         (0, true), (408, true), (409, true), (429, true), (500, true), (502, true),

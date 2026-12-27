@@ -224,6 +224,45 @@ export async function createSquareTerminalCheckout(params: {
   return { checkoutId, status: result?.checkout?.status ?? null, raw: result };
 }
 
+/** True when Square already counts the order as paid. A failed lookup is
+ * "not known to be paid": creating the checkout then decides what happens. */
+async function isSquareOrderCompleted(accessToken: string, squareOrderId: string): Promise<boolean> {
+  try {
+    const response = await fetch(`${SQUARE_BASE_URL}/v2/orders/${squareOrderId}`, {
+      headers: { "Authorization": `Bearer ${accessToken}`, "Square-Version": SQUARE_VERSION },
+    });
+    const result = await response.json().catch(() => ({}));
+    return response.ok && result?.order?.state === "COMPLETED";
+  } catch {
+    return false;
+  }
+}
+
+/** How many dead checkouts one order may replace before staff are needed. */
+const MAX_CHECKOUT_ATTEMPTS = 10;
+
+/** Starts the checkout, moving past earlier ones that were cancelled or timed
+ * out. Square returns the existing checkout (with its current status) for a
+ * repeated key, so walking the keys in order needs nothing stored: a double tap
+ * or a lost reply finds the same live checkout, and only a CANCELED one is ever
+ * replaced. */
+async function startLiveCheckout(params: {
+  accessToken: string;
+  baseKey: string;
+  payload: (idempotencyKey: string) => unknown;
+}) {
+  for (let attempt = 1; attempt <= MAX_CHECKOUT_ATTEMPTS; attempt++) {
+    const checkout = await createSquareTerminalCheckout({
+      accessToken: params.accessToken,
+      baseUrl: SQUARE_BASE_URL,
+      squareVersion: SQUARE_VERSION,
+      payload: params.payload(attempt === 1 ? params.baseKey : `${params.baseKey}-${attempt}`),
+    });
+    if (checkout.status !== "CANCELED") return checkout;
+  }
+  throw new SquareApiError("Too many cancelled payments for this order. Please ask a member of staff.", 409, "");
+}
+
 // ---------------------------------------------------------------------------
 // Request handler
 // ---------------------------------------------------------------------------
@@ -310,6 +349,19 @@ export async function handler(req: Request): Promise<Response> {
     if (!order.external_order_id) {
       return jsonResponse({ error: "This order has no Square external_order_id." }, 409);
     }
+    // Already paid (a late payment followed by "Try Again"). checkoutId is an
+    // empty string, not missing, so that installed apps carry on to polling,
+    // where pos-square-order-pay reports the payment.
+    const alreadyPaid = () =>
+      jsonResponse({
+        orderId,
+        squareOrderId: order.external_order_id,
+        checkoutId: "",
+        status: "COMPLETED",
+        alreadyPaid: true,
+      });
+    if (order.status === "paid") return alreadyPaid();
+
     if (!isCheckoutEligibleStatus(order.status as string)) {
       return jsonResponse(
         { error: `Order is not eligible for Terminal checkout (status: ${order.status}).` },
@@ -429,29 +481,32 @@ export async function handler(req: Request): Promise<Response> {
     // ---------------------------------------------------------------
 
     const squareOrderId = order.external_order_id as string;
-    const payload = buildTerminalCheckoutPayload({
-      idempotencyKey: `${order.idempotency_key}-terminal`,
-      amountCents,
-      currency: order.currency as string,
-      squareOrderId,
-      orderId,
-      deviceId: deviceResolution.deviceId,
-    });
+    if (await isSquareOrderCompleted(accessToken, squareOrderId)) return alreadyPaid();
 
     let checkout;
     try {
-      checkout = await createSquareTerminalCheckout({
+      checkout = await startLiveCheckout({
         accessToken,
-        baseUrl: SQUARE_BASE_URL,
-        squareVersion: SQUARE_VERSION,
-        payload,
+        baseKey: `${order.idempotency_key}-terminal`,
+        payload: (idempotencyKey) =>
+          buildTerminalCheckoutPayload({
+            idempotencyKey,
+            amountCents,
+            currency: order.currency as string,
+            squareOrderId,
+            orderId,
+            deviceId: deviceResolution.deviceId,
+          }),
       });
     } catch (err) {
+      // The customer may have paid between the check above and this request.
+      if (await isSquareOrderCompleted(accessToken, squareOrderId)) return alreadyPaid();
       const message = err instanceof SquareApiError ? err.message : "Square Terminal checkout failed.";
       await adminClient
         .from("orders")
         .update({ status: "payment_failed", last_pos_error: message.slice(0, 500) })
-        .eq("id", orderId);
+        .eq("id", orderId)
+        .neq("status", "paid");
       console.error("Square Terminal checkout failed:", err);
       return jsonResponse({ error: message }, err instanceof SquareApiError ? 502 : 500);
     }

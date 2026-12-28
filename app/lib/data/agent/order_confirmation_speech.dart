@@ -24,6 +24,14 @@ const String orderNotSentMessage =
 const String paymentUnconfirmedMessage =
     "I couldn't confirm your payment. Please ask a member of staff before paying again.";
 
+/// Shown when the card reader's checkout was cancelled and nothing was paid.
+const String paymentCancelledMessage =
+    "I couldn't take that payment because it was cancelled. You haven't been charged.";
+
+/// Shown when the kiosk stopped waiting and cancelled the checkout itself.
+const String paymentTimedOutMessage =
+    "I didn't see your payment in time, so I cancelled it. You haven't been charged.";
+
 /// What to speak once the server has actually finished creating the order —
 /// never before, and never claiming more than the backend reported.
 /// [posStatus] is whatever `pos-square-order-submit` returned (via

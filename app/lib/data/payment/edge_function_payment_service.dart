@@ -31,8 +31,13 @@ class EdgeFunctionPaymentService implements PaymentService {
   }
 
   @override
-  Future<PaymentPollResult> checkPayment({required String orderId}) async {
-    final result = await _transport.invoke('pos-square-order-pay', {'orderId': orderId});
+  Future<PaymentPollResult> checkPayment({required String orderId, String? checkoutId, bool cancel = false}) async {
+    final hasCheckout = checkoutId != null && checkoutId.isNotEmpty;
+    final result = await _transport.invoke('pos-square-order-pay', {
+      'orderId': orderId,
+      if (hasCheckout) 'checkoutId': checkoutId,
+      if (hasCheckout && cancel) 'cancelCheckout': true,
+    });
 
     final data = result.data;
     if (result.status == 200 && data is Map) {
@@ -41,6 +46,7 @@ class EdgeFunctionPaymentService implements PaymentService {
         paid: map['paymentStatus'] == 'COMPLETED',
         paymentId: map['paymentId'] as String?,
         status: map['orderStatus'] as String?,
+        cancelled: map['paymentStatus'] == 'CANCELED',
       );
     }
 

@@ -116,6 +116,40 @@ async function squareRequest(
   return result;
 }
 
+type TerminalCheckout = { id: string; status: string; order_id?: string; cancel_reason?: string };
+
+/** The kiosk's Terminal checkout, cancelled first if asked. Only one made for
+ * this order is read or touched. Null when it cannot be read: the order itself
+ * still says whether it is paid. */
+async function kioskCheckout(
+  accessToken: string,
+  checkoutId: unknown,
+  squareOrderId: string,
+  cancel: boolean,
+): Promise<TerminalCheckout | null> {
+  if (typeof checkoutId !== "string" || !/^[A-Za-z0-9_-]{1,100}$/.test(checkoutId)) return null;
+  const path = `/v2/terminals/checkouts/${checkoutId}`;
+  const read = async () => (await squareRequest(accessToken, path, "GET"))?.checkout as TerminalCheckout;
+
+  try {
+    let checkout = await read();
+    if (checkout?.order_id !== squareOrderId) return null;
+
+    if (cancel && (checkout.status === "PENDING" || checkout.status === "IN_PROGRESS")) {
+      try {
+        checkout = (await squareRequest(accessToken, `${path}/cancel`, "POST"))?.checkout ?? await read();
+      } catch {
+        // Refused, for instance because the customer has just paid.
+        checkout = await read();
+      }
+    }
+    return checkout;
+  } catch (err) {
+    console.error("Terminal checkout lookup failed:", err instanceof Error ? err.message : err);
+    return null;
+  }
+}
+
 export async function handler(req: Request): Promise<Response> {
   if (req.method === "OPTIONS") {
     return new Response("ok", { headers: corsHeaders });
@@ -378,6 +412,15 @@ export async function handler(req: Request): Promise<Response> {
     const squareOrderId =
       order.external_order_id as string;
 
+    // Before reading the order, so that a payment which beat the cancel is
+    // seen below.
+    const checkout = await kioskCheckout(
+      accessToken,
+      body?.checkoutId,
+      squareOrderId,
+      body?.cancelCheckout === true,
+    );
+
     // ---------------------------------------------------------------
     // Retrieve current Square order
     // ---------------------------------------------------------------
@@ -470,6 +513,16 @@ export async function handler(req: Request): Promise<Response> {
     // The customer has not paid yet. This is the normal answer while the
     // kiosk polls, so it must not look like a failure.
     if (!authorizedTender) {
+      // CANCEL_REQUESTED is not here: the buyer may still finish that one.
+      if (checkout?.status === "CANCELED") {
+        return jsonResponse({
+          orderId,
+          squareOrderId,
+          paymentStatus: "CANCELED",
+          cancelReason: checkout.cancel_reason ?? null,
+          orderStatus: currentOrder.state,
+        });
+      }
       return jsonResponse({
         orderId,
         squareOrderId,

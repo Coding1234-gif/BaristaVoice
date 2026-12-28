@@ -23,7 +23,10 @@ class PaymentPollResult {
   final String? paymentId;
   final String? status;
 
-  const PaymentPollResult({required this.paid, this.paymentId, this.status});
+  /// True when the card reader's checkout is over without any payment.
+  final bool cancelled;
+
+  const PaymentPollResult({required this.paid, this.paymentId, this.status, this.cancelled = false});
 }
 
 class PaymentServiceException implements Exception {
@@ -48,5 +51,7 @@ class PaymentServiceException implements Exception {
 abstract class PaymentService {
   Future<TerminalCheckoutResult> startTerminalCheckout({required String orderId});
 
-  Future<PaymentPollResult> checkPayment({required String orderId});
+  /// [checkoutId] lets the server notice a cancelled checkout; [cancel] asks
+  /// it to cancel that checkout, for when the kiosk stops waiting.
+  Future<PaymentPollResult> checkPayment({required String orderId, String? checkoutId, bool cancel = false});
 }

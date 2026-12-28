@@ -203,6 +203,9 @@ class KioskController extends StateNotifier<KioskState> {
 
   Timer? _paymentPollTimer;
 
+  /// The card reader checkout that may still take this customer's money.
+  String? _checkoutId;
+
   /// The cart that [KioskState.pendingIdempotencyKey] was issued for.
   String? _pendingCart;
 
@@ -609,8 +612,10 @@ class KioskController extends StateNotifier<KioskState> {
     _paymentPollTimer?.cancel();
     state = state.copyWith(paymentPhase: PaymentPhase.startingCheckout, clearPaymentError: true);
 
+    _checkoutId = null;
+    final TerminalCheckoutResult checkout;
     try {
-      await _payment.startTerminalCheckout(orderId: orderId);
+      checkout = await _payment.startTerminalCheckout(orderId: orderId);
     } catch (e) {
       if (!_isCurrentOrder(orderId)) return;
       final message = e is PaymentServiceException
@@ -620,7 +625,11 @@ class KioskController extends StateNotifier<KioskState> {
       _say(buildPaymentFailedSpeech(message));
       return;
     }
-    if (!_isCurrentOrder(orderId)) return;
+    if (!_isCurrentOrder(orderId)) {
+      _cancelAbandonedCheckout(orderId, checkout.checkoutId);
+      return;
+    }
+    _checkoutId = checkout.checkoutId;
 
     state = state.copyWith(paymentPhase: PaymentPhase.awaitingPayment);
     _say(paymentPendingSpeech);
@@ -632,10 +641,14 @@ class KioskController extends StateNotifier<KioskState> {
   bool _isCurrentOrder(String orderId) => mounted && state.confirmedOrderId == orderId;
 
   /// Polls `pos-square-order-pay` (via [_payment]) until it reports the
-  /// payment captured, a hard failure, or the attempt budget runs out. A
-  /// passing problem (timeout, busy server) is not a failed payment: polling
-  /// carries on. One request at a time, so an older reply can never overtake
-  /// a newer one.
+  /// payment captured or cancelled, a hard failure, or the attempt budget runs
+  /// out. A passing problem (timeout, busy server) is not a failed payment:
+  /// polling carries on. One request at a time, so an older reply can never
+  /// overtake a newer one.
+  ///
+  /// The last attempt also cancels the checkout, so the card reader cannot take
+  /// the money after the kiosk has said payment did not happen. Unless the
+  /// server confirms the cancel, the customer is told to ask staff.
   void _startPollingForPayment(String orderId) {
     var attempts = 0;
     var inFlight = false;
@@ -643,11 +656,12 @@ class KioskController extends StateNotifier<KioskState> {
       attempts++;
       if (inFlight) return;
       inFlight = true;
+      final givingUp = attempts >= _paymentPollMaxAttempts;
 
       PaymentPollResult? result;
       PaymentServiceException? hardFailure;
       try {
-        result = await _payment.checkPayment(orderId: orderId);
+        result = await _payment.checkPayment(orderId: orderId, checkoutId: _checkoutId, cancel: givingUp);
       } on PaymentServiceException catch (e) {
         if (!e.retryable) hardFailure = e;
       } catch (e) {
@@ -658,18 +672,33 @@ class KioskController extends StateNotifier<KioskState> {
 
       if (result?.paid ?? false) {
         timer.cancel();
-        state = state.copyWith(paymentPhase: PaymentPhase.paid);
-        _say(paymentSucceededSpeech);
-        return;
-      }
-
-      if (hardFailure != null || attempts >= _paymentPollMaxAttempts) {
+        _finishPaid();
+      } else if (result?.cancelled ?? false) {
         timer.cancel();
-        final message = hardFailure?.message ?? paymentUnconfirmedMessage;
-        state = state.copyWith(paymentPhase: PaymentPhase.failed, paymentError: message);
-        _say(buildPaymentFailedSpeech(message));
+        _finishFailed(givingUp ? paymentTimedOutMessage : paymentCancelledMessage);
+      } else if (hardFailure != null || givingUp) {
+        timer.cancel();
+        _finishFailed(hardFailure?.message ?? paymentUnconfirmedMessage);
       }
     });
+  }
+
+  void _finishPaid() {
+    _checkoutId = null;
+    state = state.copyWith(paymentPhase: PaymentPhase.paid);
+    _say(paymentSucceededSpeech);
+  }
+
+  void _finishFailed(String message) {
+    state = state.copyWith(paymentPhase: PaymentPhase.failed, paymentError: message);
+    _say(buildPaymentFailedSpeech(message));
+  }
+
+  /// Best effort, for a checkout nobody is waiting on any more.
+  void _cancelAbandonedCheckout(String orderId, String checkoutId) {
+    unawaited(_payment
+        .checkPayment(orderId: orderId, checkoutId: checkoutId, cancel: true)
+        .then((_) {}, onError: (Object e) => debugPrint('[payment] cancel failed: $e')));
   }
 
   /// Customer tapped "Try Again" after [PaymentPhase.failed]. Re-runs the
@@ -683,6 +712,10 @@ class KioskController extends StateNotifier<KioskState> {
 
   void resetOrder() {
     _paymentPollTimer?.cancel();
+    final orderId = state.confirmedOrderId;
+    final checkoutId = _checkoutId;
+    _checkoutId = null;
+    if (orderId != null && checkoutId != null) _cancelAbandonedCheckout(orderId, checkoutId);
     // Anything still in flight belongs to the customer who just left: its
     // reply must not land in the next customer's fresh order.
     _turnId++;

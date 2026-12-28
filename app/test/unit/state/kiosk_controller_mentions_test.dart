@@ -72,7 +72,7 @@ class _NeverCalledPayment implements PaymentService {
       throw UnimplementedError();
 
   @override
-  Future<PaymentPollResult> checkPayment({required String orderId}) => throw UnimplementedError();
+  Future<PaymentPollResult> checkPayment({required String orderId, String? checkoutId, bool cancel = false}) => throw UnimplementedError();
 }
 
 const _menu = CafeMenu(cafeName: 'Bean & Bloom', items: [

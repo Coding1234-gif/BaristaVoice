@@ -54,9 +54,9 @@ export function setFakeEnv() {
   Deno.env.set("SQUARE_ENVIRONMENT", "sandbox");
 }
 
-export async function call(handler: (r: Request) => Promise<Response>) {
+export async function call(handler: (r: Request) => Promise<Response>, extra: Json = {}) {
   const response = await handler(
-    new Request("http://fn.test", { method: "POST", body: JSON.stringify({ orderId: "order-1" }) }),
+    new Request("http://fn.test", { method: "POST", body: JSON.stringify({ orderId: "order-1", ...extra }) }),
   );
   return { status: response.status, body: await response.json() };
 }

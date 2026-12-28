@@ -57,6 +57,7 @@ export async function probe(token: string, options: { fetchImpl?: typeof fetch; 
     handler: (r: Request) => Promise<Response>;
     total: number;
     key: string;
+    body?: Json;
   }) {
     const writes: Json[] = [];
     const previous = globalThis.fetch;
@@ -66,7 +67,8 @@ export async function probe(token: string, options: { fetchImpl?: typeof fetch; 
       if (url.hostname === "connect.squareupsandbox.com") {
         // Reads only: the probe never lets the handler capture anything.
         const startsCheckout = run.handler === startCheckout && url.pathname === "/v2/terminals/checkouts";
-        if (request.method !== "GET" && !startsCheckout) {
+        const cancels = run.body?.cancelCheckout === true && url.pathname.endsWith("/cancel");
+        if (request.method !== "GET" && !startsCheckout && !cancels) {
           return Response.json({ errors: "blocked by probe" }, { status: 400 });
         }
         return await realFetch(request);
@@ -86,7 +88,7 @@ export async function probe(token: string, options: { fetchImpl?: typeof fetch; 
       ]);
     }) as typeof fetch;
     try {
-      const reply = await call(run.handler);
+      const reply = await call(run.handler, { orderId: "order-1", ...run.body });
       const savedStatus = writes.map((w) => w.status);
       if (run.handler === startCheckout) {
         const { checkoutId, status, alreadyPaid, error } = reply.body;
@@ -158,6 +160,19 @@ export async function probe(token: string, options: { fetchImpl?: typeof fetch; 
       replayStatus: replay.checkout?.status ?? replay,
     };
 
+    // What the kiosk does when it stops waiting.
+    let ourCancel: Json | null = null;
+    if (!FINAL.includes(later.checkout)) {
+      ourCancel = await withFakeDatabase({
+        squareOrderId,
+        handler: confirm,
+        total: orderAmount / 100,
+        key,
+        body: { checkoutId, cancelCheckout: true },
+      }) as Json;
+      ourCancel.checkoutNow = (await square("GET", `/v2/terminals/checkouts/${checkoutId}`)).checkout?.status;
+    }
+
     // The fixed "Try Again", run for real. A new checkout goes to the success
     // device, so give it time and see whether it pays the order.
     const ran = await withFakeDatabase({ squareOrderId, handler: startCheckout, total: orderAmount / 100, key }) as Json;
@@ -177,7 +192,7 @@ export async function probe(token: string, options: { fetchImpl?: typeof fetch; 
       const state = (await square("GET", `/v2/terminals/checkouts/${id}`)).checkout?.status;
       if (state && !FINAL.includes(state)) await square("POST", `/v2/terminals/checkouts/${id}/cancel`);
     }
-    const result = { name, atEnd, later, ourAnswer: answer, retrySameKey: retry, ourRetry };
+    const result = { name, atEnd, later, ourAnswer: answer, retrySameKey: retry, ourCancel, ourRetry };
     console.log(JSON.stringify(result, null, 2));
     return result;
   }

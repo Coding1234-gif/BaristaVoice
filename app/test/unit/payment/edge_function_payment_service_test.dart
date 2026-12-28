@@ -168,6 +168,27 @@ void main() {
       expect(result.checkoutStatus, 'COMPLETED');
     });
 
+    test('sends the checkout id, asks to cancel only when told to, and reads a cancellation', () async {
+      final sent = <Map<String, dynamic>>[];
+      final transport = _FakeTransport((_, body) {
+        sent.add(body);
+        return const PaymentTransportResult(status: 200, data: {'paymentStatus': 'CANCELED'});
+      });
+      final service = EdgeFunctionPaymentService(transport);
+
+      final result = await service.checkPayment(orderId: 'order-1', checkoutId: 'chk-1');
+      await service.checkPayment(orderId: 'order-1', checkoutId: 'chk-1', cancel: true);
+      await service.checkPayment(orderId: 'order-1', checkoutId: '', cancel: true);
+
+      expect(result.cancelled, isTrue);
+      expect(result.paid, isFalse);
+      expect(sent, [
+        {'orderId': 'order-1', 'checkoutId': 'chk-1'},
+        {'orderId': 'order-1', 'checkoutId': 'chk-1', 'cancelCheckout': true},
+        {'orderId': 'order-1'},
+      ]);
+    });
+
     test('errors that may pass are marked retryable; refusals are not', () async {
       for (final (status, retryable) in [
         (0, true), (408, true), (409, true), (429, true), (500, true), (502, true),

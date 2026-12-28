@@ -65,3 +65,17 @@ made a new checkout that completed and was recorded `paid`; a pending checkout w
 reused; a paid order was reported as already paid.
 
 Not yet tested: the default deadline.
+
+## Cancelling and reporting the checkout
+
+`pos-square-order-pay` accepts `checkoutId` (reports `CANCELED` at once) and
+`cancelCheckout` (cancels it when the kiosk stops waiting). Offline tests:
+`functions/_payment_tests/checkout_cancel.test.ts`.
+
+Confirmed against the sandbox (2026-12-28): on both scenarios that stay
+`PENDING`, `ourCancel` cancelled the checkout and reported `CANCELED`, and a
+retry made a new one. Cancelling a checkout while a card is being read
+(`IN_PROGRESS`) cannot be simulated and needs a physical terminal.
+
+Confirmed end to end on the live web kiosk (2026-12-28): an order over the
+sandbox limit, left alone, ended with the "so I cancelled it" message.

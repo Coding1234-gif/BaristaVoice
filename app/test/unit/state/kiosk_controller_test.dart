@@ -1,3 +1,4 @@
+import 'package:barista_voice/data/agent/order_confirmation_speech.dart';
 import 'dart:async';
 import 'dart:typed_data';
 
@@ -61,9 +62,14 @@ class _FakePaymentService implements PaymentService {
   Future<TerminalCheckoutResult> Function(String orderId)? onStartCheckout;
   Future<PaymentPollResult> Function(String orderId, int attempt)? onCheckPayment;
 
+  Future<PaymentPollResult> Function()? onCancel;
+
   int startCheckoutCallCount = 0;
   int checkPaymentCallCount = 0;
   final List<String> startCheckoutOrderIds = [];
+
+  /// Checkout ids the kiosk asked to have cancelled.
+  final List<String?> cancelledCheckouts = [];
 
   @override
   Future<TerminalCheckoutResult> startTerminalCheckout({required String orderId}) {
@@ -75,8 +81,13 @@ class _FakePaymentService implements PaymentService {
   }
 
   @override
-  Future<PaymentPollResult> checkPayment({required String orderId}) {
+  Future<PaymentPollResult> checkPayment({required String orderId, String? checkoutId, bool cancel = false}) {
     checkPaymentCallCount++;
+    if (cancel) {
+      cancelledCheckouts.add(checkoutId);
+      final onCancel = this.onCancel;
+      if (onCancel != null) return onCancel();
+    }
     final handler = onCheckPayment;
     if (handler != null) return handler(orderId, checkPaymentCallCount);
     return Future.value(const PaymentPollResult(paid: false));
@@ -257,6 +268,51 @@ void main() {
         final controller = confirmed(async, _FakePaymentService());
         async.elapse(const Duration(seconds: 90));
         expect(controller.state.paymentError, contains('before paying again'));
+      });
+    });
+
+    test('cancels the checkout when it gives up, and only then says nothing was charged', () {
+      fakeAsync((async) {
+        final payment = _FakePaymentService()
+          ..onCancel = () async => const PaymentPollResult(paid: false, cancelled: true);
+        final controller = confirmed(async, payment);
+        async.elapse(const Duration(seconds: 90));
+
+        expect(payment.cancelledCheckouts, ['checkout-1']);
+        expect(controller.state.paymentError, paymentTimedOutMessage);
+      });
+    });
+
+    test('shows a payment that landed just before the cancel', () {
+      fakeAsync((async) {
+        final payment = _FakePaymentService()..onCancel = () async => const PaymentPollResult(paid: true);
+        final controller = confirmed(async, payment);
+        async.elapse(const Duration(seconds: 90));
+
+        expect(controller.state.paymentPhase, PaymentPhase.paid);
+      });
+    });
+
+    test('a checkout cancelled on the card reader shows at once', () {
+      fakeAsync((async) {
+        final payment = _FakePaymentService()
+          ..onCheckPayment = (_, _) async => const PaymentPollResult(paid: false, cancelled: true);
+        final controller = confirmed(async, payment);
+        async.elapse(const Duration(seconds: 2));
+
+        expect(controller.state.paymentError, paymentCancelledMessage);
+        expect(payment.cancelledCheckouts, isEmpty);
+      });
+    });
+
+    test('New order during payment cancels the abandoned checkout', () {
+      fakeAsync((async) {
+        final payment = _FakePaymentService();
+        final controller = confirmed(async, payment);
+        controller.resetOrder();
+        async.flushMicrotasks();
+
+        expect(payment.cancelledCheckouts, ['checkout-1']);
       });
     });
 
